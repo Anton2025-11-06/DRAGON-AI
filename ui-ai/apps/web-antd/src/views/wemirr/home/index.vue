@@ -81,6 +81,9 @@ type Segment =
 const TOOL_KIND_LABELS: Record<string, string> = {
   AskUser: '向你提问',
   Bash: '执行命令',
+  // agentscope 压缩工具（compression_tool_enabled 开启后模型主动调用）：
+  // 不带这条就会露出英文原名 CompressContext
+  CompressContext: '压缩上下文',
   Edit: '编辑文件',
   Glob: '查找文件',
   Grep: '搜索内容',
@@ -2052,6 +2055,15 @@ export default defineComponent({
       previewModal.open = false;
     }
 
+    /** 下载名补后缀：name 缺扩展名时取 path 末段的真实后缀兜底（历史输出物常见） */
+    function resolveDownloadName(name: string, path: string): string {
+      const dot = name.lastIndexOf('.');
+      if (dot !== -1 && dot !== name.length - 1) return name;
+      const base = path.slice(path.lastIndexOf('/') + 1);
+      const pd = base.lastIndexOf('.');
+      return pd > 0 ? `${name}${base.slice(pd)}` : name;
+    }
+
     /** 按绝对路径下载（预览头 / 输出物卡片用；同 downloadItem 的 blob 下载，带 token） */
     async function downloadByPath(path: string, name: string) {
       try {
@@ -2070,7 +2082,7 @@ export default defineComponent({
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = name;
+        a.download = resolveDownloadName(name, path);
         a.click();
         URL.revokeObjectURL(url);
       } catch {

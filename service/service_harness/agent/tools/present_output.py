@@ -57,6 +57,12 @@ def normalize_artifacts(files: Any) -> list[dict]:
         if raw in seen:
             continue
         name = str(f.get("name") or "").strip() or posixpath.basename(raw)
+        # 展示名必须带文件后缀：前端既按 name 判预览类型、又按 name 定下载文件名，
+        # 模型却常只给不带后缀的中文名（如“销售报告”），两头都坏——预览报“不支持”、
+        # 下载下来是无扩展名打不开的文件。name 缺后缀时补上 path 的真实后缀
+        # （posixpath.splitext 返回含点的扩展名；path 本身也没后缀则不补）。
+        if not posixpath.splitext(name)[1]:
+            name += posixpath.splitext(raw)[1]
         description = str(f.get("description") or "").strip()
         seen.add(raw)
         out.append({"name": name, "path": raw, "description": description})
@@ -86,7 +92,9 @@ _PRESENT_OUTPUT_SCHEMA: dict[str, Any] = {
                     },
                     "name": {
                         "type": "string",
-                        "description": "展示用文件名，可留空；留空时取路径最后一段。",
+                        "description": (
+                            "展示用文件名，建议直接带上文件后缀（如 report.xlsx）；"
+                            "留空或漏了后缀，会自动按 path 的真实后缀补齐。"),
                     },
                     "description": {
                         "type": "string",

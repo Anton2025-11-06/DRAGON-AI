@@ -226,7 +226,10 @@ function extOf(name: string): string {
     : name.slice(i + 1).toLowerCase();
 }
 
-const ext = computed(() => extOf(props.name));
+// name 缺后缀时回落 path 的真实后缀：输出物卡片的展示名可能没扩展名（尤其
+// 后端补齐上线前落库的历史数据），kind 判空会误报“不支持在线预览”；
+// path 指向沙箱里的真实文件，拿它的后缀兜底最可靠。
+const ext = computed(() => extOf(props.name) || extOf(props.path));
 
 const kind = computed<PreviewKind>(() => {
   const byExt = EXT_KIND[ext.value];
@@ -336,6 +339,12 @@ function close() {
   emit('update:open', false);
 }
 
+/** 下载落地名：name 缺后缀时补 path 的真实后缀，避免下回来是无扩展名打不开的文件 */
+const downloadName = computed(() => {
+  const fromPath = extOf(props.path);
+  return !fromPath || extOf(props.name) ? props.name : `${props.name}.${fromPath}`;
+});
+
 /** 下载当前文件：已取回的字节直接落地，超大那份没取回则回落下载口 */
 async function download() {
   try {
@@ -349,7 +358,7 @@ async function download() {
     const url = URL.createObjectURL(data);
     const a = document.createElement('a');
     a.href = url;
-    a.download = props.name;
+    a.download = downloadName.value;
     a.click();
     // 延迟释放，避免部分浏览器在下载开始前 URL 失效
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);

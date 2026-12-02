@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agentscope.agent import Agent, InjectionConfig, ReActConfig
+from agentscope.agent import Agent, InjectionConfig, ReActConfig, ContextConfig
 from agentscope.permission import (
     AdditionalWorkingDirectory, PermissionMode,
 )
@@ -66,6 +66,12 @@ def _injection_config() -> InjectionConfig:
         # 同一调用连续失败 3 次即提示换路子（与《走不通的时候》分级对齐）
         tool_retries_limit=3,
         template=RUNTIME_STATE_TEMPLATE,
+    )
+
+def _context_config():
+    return ContextConfig(
+        compression_fallback_to_truncation=True,
+        compression_tool_enabled=True
     )
 
 
@@ -207,6 +213,9 @@ async def _build_system_prompt(workspace: Any, mount_summary: dict | None = None
     return prompt
 
 
+
+
+
 async def build_agent(state: AgentState, workspace: Any, model: Any,
                       mounted_tools: list | None = None,
                       mount_summary: dict | None = None,
@@ -238,4 +247,5 @@ async def build_agent(state: AgentState, workspace: Any, model: Any,
         offloader=workspace,
         react_config=ReActConfig(max_iters=max_iters),
         injection_config=_injection_config(),
+        context_config=_context_config()
     )
