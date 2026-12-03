@@ -161,6 +161,22 @@ function newRow(seed?: Partial<GrantRow>): GrantRow {
   };
 }
 
+/**
+ * 新增一行且预拉候选：默认行就是 USER 粒度，不主动拉一次就会得到
+ * 「下拉框里什么都看不到」的空列表（必须切一下类型再切回来才有数据）。
+ * 部门走共享组织树；全员不需要选人。与 onTypeChange 保持同一分枝。
+ */
+function appendRow(seed?: Partial<GrantRow>): GrantRow {
+  const row = newRow(seed);
+  rows.value.push(row);
+  if (row.granteeType === GRANTEE_TYPE.DEPT) {
+    ensureAclDeptTree();
+  } else if (needGrantee(row.granteeType)) {
+    loadOptions(row);
+  }
+  return row;
+}
+
 async function loadOptions(row: GrantRow, keyword?: string) {
   if (!needGrantee(row.granteeType)) return;
   row.fetching = true;
@@ -266,13 +282,15 @@ async function loadAll() {
     ownerId.value = grants?.resource?.owner_id ?? 0;
     resourceTitle.value = grants?.resource?.title || props.resourceName || '';
     rows.value = toRows(grants?.items ?? []);
-    if (rows.value.length === 0) {
-      rows.value = [newRow()];
-    }
     // 已有部门行时预拉组织树：不预拉的话首屏展开后部门位置只能看到裸 id，
     // 很迟才能看到名字（a-tree-select 自己不会触发拉取）
     if (rows.value.some((r) => r.granteeType === GRANTEE_TYPE.DEPT)) {
       ensureAclDeptTree();
+    }
+    if (rows.value.length === 0) {
+      // 空集合时默认给一行 USER 候选，必须同步拉一次候选，否则弹窗里默认
+      // 就是一份空名单，要点开下拉前先手动切一下类型才能看到人。
+      appendRow();
     }
   } catch (error: any) {
     // 403/400 都进提示态：没有 share 的人本来就不该看到别人拿到过什么，
@@ -406,7 +424,7 @@ function toggleAction(row: GrantRow, code: string, checked: boolean) {
       <a-button
         :disabled="!!denied"
         type="primary"
-        @click="rows.push(newRow())"
+        @click="appendRow()"
       >
         添加主体
       </a-button>

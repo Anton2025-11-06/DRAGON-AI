@@ -132,8 +132,8 @@ class UserGroupService:
                                login_user: dict = None) -> list:
         """成员候选用户：除系统管理员账号外不做其它筛人，供用户组页的选人控件用。
 
-        不走数据范围过滤（grantee_options 的 apply_data_scope 显式传 False）：建组就
-        是把人拉进同一个项目，协作对象常在别的部门，按组织范围筛会让人找不到人。
+        不走数据范围过滤（ACL 授权候选人同口径，见 grantee_options）：建组就是
+        把人拉进同一个项目，协作对象常在别的部门，按组织范围筛会让人找不到人。
         唯一的限制是管理员账号不出现在这里，而且写入侧也挡一道（见 assign_members）：
         否则手造一个 user_ids=[管理员] 就能把看不见的人塞进组，再靠下面的成员列表
         把他的姓名/账号/部门读出来。
@@ -149,7 +149,7 @@ class UserGroupService:
         from service.service_system.services.acl_service import AclService  # 延迟导入避开相互引用
 
         rows = await AclService.grantee_options(GRANTEE_USER, keyword, limit,
-                                                login_user=login_user, apply_data_scope=False)
+                                                login_user=login_user)
         # 逐列下发姓名/账号/部门：前端拼选项标签不该再从 label 里回拆字串
         return [{"user_id": r["grantee_id"], "username": r.get("username"),
                  "real_name": r.get("real_name"), "dept_name": r.get("dept_name"),

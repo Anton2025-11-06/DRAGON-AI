@@ -28,7 +28,7 @@ from common.common_entity.user_entity import User
 from common.common_exception.custom_exception import UnauthorizedException
 from common.common_log.log_init import log
 from common.common_mysql.mysql import mysql_client
-from common.common_permission.permission import build_data_scope_filter, is_admin
+from common.common_permission.permission import is_admin
 from common.common_permission.resource_guard import (
     ACTION_SHARE, GRANTEE_ALL, GRANTEE_DEPT, GRANTEE_GROUP, GRANTEE_LABELS,
     GRANTEE_ROLE, GRANTEE_USER, RESOURCE_SPECS, action_label, check_actions,
@@ -129,19 +129,19 @@ class AclService:
 
     @staticmethod
     async def grantee_options(grantee_type: int, keyword: str = None, limit: int = 20,
-                              login_user: dict = None, apply_data_scope: bool = True) -> list[dict]:
+                              login_user: dict = None) -> list[dict]:
         """授权主体候选（用户/角色/部门/用户组）。全员不用检索，固定返回一条。
 
-        apply_data_scope 只作用在用户候选上，默认按数据范围过滤（能授权不等于能翻
-        全公司通讯录）。用户组加成员那个口显式传 False：建组是把人拉进同一个项目，
-        协作对象常在别的部门，按组织范围筛会让人找不到人。
-
-        隐藏口径都只落在「候选列表」这一侧，存在性校验与在册回显（_grantee_names）
+        用户候选的可见口径（与用户组「成员候选」同源，都是通讯录语义）：
+        - ADMIN：能翻所有在职用户；
+        - 非 ADMIN：能翻 ADMIN 之外的所有在职用户。
+          只藏「谁是管理员」这一层敏感信息，不再叠加 data_scope 过滤 ——
+          授权弹窗要把协作对象选得出来，按组织范围筛会让非 ADMIN 在 SELF/DEPT
+          档只看得到自己那一小圈，弹窗打开就是一份空名单，等于把授权入口封死。
+        隐藏口径只落在「候选列表」这一侧，存在性校验与在册回显（_grantee_names）
         刻意不动 —— 已经授给管理员、或授给别人的那个组的行，仍然要能回显出名字，
-        否则授权列表会凭空少一片：
-        - 用户：非 ADMIN 看不到管理员账号（谁握着管理员身份本身就是敏感信息），
-          除此之外不做其它筛人；检索命中 姓名/账号/部门 三列并逐列下发字段；
-        - 用户组：只列自己创建的，与用户组列表页同口径（组不共享）。
+        否则授权列表会凭空少一片。
+        用户组：只列自己创建的，与用户组列表页同口径（组不共享）。
         """
         limit = max(1, min(int(limit or 20), 100))
         like = f"%{keyword}%" if keyword else None
@@ -151,10 +151,6 @@ class AclService:
                 query = select(User.user_id, User.username, User.real_name, Dept.dept_name) \
                     .outerjoin(Dept, Dept.dept_id == User.dept_id) \
                     .where(User.is_deleted == 0)
-                if apply_data_scope and login_user is not None:
-                    scope_filter = build_data_scope_filter(login_user, User.created_by)
-                    if scope_filter is not None:
-                        query = query.where(scope_filter)
                 if hidden:
                     # tb_user 没有 is_admin 列，管理员身份只由 ADMIN 角色决定
                     # （与 permission.is_admin 同源），所以按角色表反查排除，
