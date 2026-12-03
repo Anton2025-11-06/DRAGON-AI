@@ -3,7 +3,7 @@
 📺 **平台介绍视频**：[▶ 国外（GitHub）](https://github.com/Anton2025-11-06/DRAGON-AI/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) · [▶ 国内（Gitee）](https://gitee.com/Anton2022/dragon-ai/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4)
 <video src="./docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4" controls width="100%" type="video/mp4"></video>
 
-> 在线体验：`47.112.175.188:12345`（viewer / viewer） · 中文 / [English](README.en.md)
+> 在线体验：`120.25.74.135:12345`（viewer / viewer） · 中文 / [English](README.en.md)
 
 > 代码仓库：[GitHub](https://github.com/Anton2025-11-06/DRAGON-AI) · [Gitee（国内加速）](https://gitee.com/Anton2022/dragon-ai)
 
