@@ -43,6 +43,7 @@ from common.common_es.index_mapping import es_doc_id
 from common.common_log.log_init import log
 from common.common_mysql.mysql import mysql_client
 from common.common_neo4j import kg_store, neo4j_client
+from common.common_utils.unicode_util import fix_surrogates
 from common.common_permission.resource_guard import (
     ACTION_GRAPH, ACTION_VIEW, ensure_action, maybe_session,
 )
@@ -588,9 +589,13 @@ async def _load_chunks(doc_id: int, kb_id: int) -> list[dict]:
     rag_settings.graph_extract_batch_chunks。
     """
     hits = await es_client.list_by_doc(int(doc_id), int(kb_id), available=True)
+    # 正文/面包屑再清一次代理字符：旧文档入库时可能还带着脏字符（当时只在送模型边界
+    # 清洗），而这里取出的 content 既进抽取 prompt（走 _clean 会兜住），也直接写进
+    # Neo4j（kg_store 按 UTF-8 打包字符串，bolt 驱动撞上代理码点会炸）——读入口清一次
+    # 同时护住两条 sink，存量脏文档不必重新构建向量也能建图
     rows = [{"chunk_index": int((h.get("_source") or {}).get(RC.ES_FIELD_INDEX) or 0),
-             "content": str((h.get("_source") or {}).get(RC.ES_FIELD_CONTENT) or ""),
-             "title_path": str((h.get("_source") or {}).get(RC.ES_FIELD_TITLE_PATH) or "")}
+             "content": fix_surrogates(str((h.get("_source") or {}).get(RC.ES_FIELD_CONTENT) or "")),
+             "title_path": fix_surrogates(str((h.get("_source") or {}).get(RC.ES_FIELD_TITLE_PATH) or ""))}
             for h in hits]
     return [r for r in rows if r["content"].strip()]
 

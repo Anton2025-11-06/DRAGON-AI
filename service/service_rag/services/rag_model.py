@@ -35,6 +35,7 @@ from common.common_constants.model_constant import (
 )
 from common.common_log.log_init import log
 from common.common_model.model_types import ModelConfig
+from common.common_utils.unicode_util import fix_surrogates
 
 # 进程内模型配置缓存：{model_id: (过期时间, 配置或 None)}
 _MODEL_CACHE: dict[int, tuple[float, Optional[ModelConfig]]] = {}
@@ -698,37 +699,18 @@ class RagModelService:
 
 # ==================== 内部小工具 ====================
 
-def _fix_surrogates(text: str) -> str:
-    """修掉无法按 UTF-8 编码的代理字符：成对的 UTF-16 代理对还原成原字符，落单的丢掉。
-
-    送模型时 SDK 会把请求体按 UTF-8 编码，而解析引擎（按 UTF-16 取到的表情/数学符号等）
-    偶尔留下半截代理码点（代理区 U+D800–U+DFFF）——Python 把它们当两个独立码点，默认 utf-8 编码器
-    直接抛 ``surrogates not allowed``。一条脏文本不是它自己失败：它会让**同一批 embedding
-    请求整批 500**，上层拿不到等长向量，整篇文档判 FAILED（表现为「构建向量」阶段挂掉）。
-
-    修法走 utf-16 往返：``encode("utf-16", "surrogatepass")`` 原样吐出代理码元，
-    ``decode("utf-16", "ignore")`` 再把合法代理对（如高位 U+D835 配低位 U+DC00）还原成 U+1D400、
-    把真正落单的代理丢弃——结果里不再有任何代理，重编 utf-8 必然成功。干净文本走 try
-    快路径原样返回，不为绝大多数切片付一次往返编码的代价。
-    """
-    try:
-        text.encode("utf-8")
-        return text
-    except UnicodeEncodeError:
-        return text.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
-
-
 def _clean(text: Any) -> str:
     """送模型前的文本清洗：非字符串兜底 + 修代理字符 + 去掉首尾空白（多数厂商对空串敏感）。
 
-    这里是所有 RAG 模型调用（向量/重排/对话/抽取/多模态）唯一的文本入口，代理字符只在
-    这一步修就够——与 max_item_chars 同一口径：只削送模型的文本，ES/MySQL 里的正文不动。
+    所有 RAG 模型调用（向量/重排/对话/抽取/多模态）都过这里，是送模型边界的兜底防线；
+    正文里的代理字符已在解析入库时由 fix_surrogates 清掉，这里再挡一层是防历史脏数据、
+    单条编辑与查询句直接撞进 SDK 的 UTF-8 编码（surrogates not allowed 会让整批失败）。
     """
     if text is None:
         return ""
     if not isinstance(text, str):
         text = str(text)
-    return _fix_surrogates(text.strip())
+    return fix_surrogates(text.strip())
 
 
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)

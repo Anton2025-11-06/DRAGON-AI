@@ -47,6 +47,7 @@ from common.common_neo4j import kg_store, neo4j_client
 from common.common_storage import MAX_FILE_SIZE
 from common.common_storage import download as storage_download
 from common.common_storage import get_storage
+from common.common_utils.unicode_util import fix_surrogates
 from service.service_rag.models.kb_entity import Document, DocumentChunk, KnowledgeBase
 from service.service_rag.services import kg_vector
 from service.service_rag.services import rag_settings as settings
@@ -985,8 +986,11 @@ async def _replace_chunks(kb: KnowledgeBase, doc_id: int, chunks: Sequence[Any],
             # 模态按媒体自己的 mime 认：内嵌一段音频却登记成 image，
             # 前端就会拿 <img> 去装一个 mp3，页面上只会碎成一张碎图标
             media_kind = getattr(image, "kind", RC.MEDIA_KIND_IMAGE)
-            content = (chunk.content or "").strip()
-            embed_text = (chunk.embed_text or chunk.content or "").strip()
+            # 正文里残留的半截代理字符在这里一次性清掉（合法代理对还原、落单丢弃）：
+            # ES 的 content 是正文唯一存放处，图谱构建、写 Neo4j、预览都读它，脏字符
+            # 会让下游多处按 UTF-8 编码炸；在入库这个唯一入口清一次，胜过到处堆防御
+            content = fix_surrogates((chunk.content or "").strip())
+            embed_text = fix_surrogates((chunk.embed_text or chunk.content or "").strip())
             if not content and not media:
                 continue      # 空正文且无图片引用的块没有任何可检索内容
             # 有图无文的块用占位词（[图片]/[音频]/[视频]）——正文只进 ES（下方 out 字典），
@@ -999,8 +1003,8 @@ async def _replace_chunks(kb: KnowledgeBase, doc_id: int, chunks: Sequence[Any],
                 # 分块正文的唯一存放处是 ES 的 content：这两列退役写空串占位（NOT NULL），
                 # MySQL 只留切片元数据（chunk_id 契约、media_url 清理依据、断点位）
                 content="", embed_text="",
-                title_path=(chunk.title_path or "")[:500],
-                sheet_name=(chunk.sheet or "")[:128], page_num=int(chunk.page or 0),
+                title_path=fix_surrogates(chunk.title_path or "")[:500],
+                sheet_name=fix_surrogates(chunk.sheet or "")[:128], page_num=int(chunk.page or 0),
                 block_id=",".join(chunk.block_ids or [])[:64] or None,
                 media_url=media or None,
                 media_type=(RC.doc_media_type_of_kind(media_kind) if media else None),
