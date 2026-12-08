@@ -46,7 +46,9 @@ class KbSearchParams(BaseModel):
     )
     kb_ids: list[int] = Field(
         default_factory=list,
-        description="限定在哪几个挂载的知识库里检索（留空 = 全部挂载的知识库）。",
+        description="要限定检索范围时才填的知识库 id 数组（整数，取自工具描述里的"
+                    "「挂载清单」）；不填 = 检索本轮全部挂载库。大多数情况留空即可，"
+                    "不要臆造不在清单里的 id。",
     )
     top_k: int = Field(
         default=5, ge=1, le=20,
@@ -92,9 +94,16 @@ def make_kb_search_tool(login_user: dict, kb_ids: list[int],
         "检索当前会话挂载的知识库，返回相关切片的内容、所属文档与相似度。"
         "用于回答涉及私有资料/内部文档/已上传文件的问题——这些内容不在公开"
         "网页上，先检索再回答，不要凭记忆编造。检索不到时明确说没找到。"
+        " query 必填（检索关键词）；kb_ids 可不填=检索全部挂载库，要限定到某库时"
+        "只填下面「挂载清单」括号里的整数 id（数组，如 [3,7]），切勿臆造 id。"
     )
+    # 挂载清单直接带上真实 kb_id：模型在工具描述里就能照抄，不必去系统提示词里
+    # 找、也不必猜（只给库名不给 id 是 kb_ids 入参错误的主要来源）。
+    listing = "、".join(f"{names.get(i, i)}(id={i})" for i in allowed)
+    if listing:
+        base_desc += f"\n挂载清单（kb_ids 只能取这些整数 id）：{listing}"
     if kb_descriptions:
-        base_desc += "\n挂载知识库：" + "；".join(kb_descriptions)
+        base_desc += "\n各库内容：" + "；".join(kb_descriptions)
 
     class KbSearch(ToolBase):
         """检索挂载的知识库（平台 RAG），返回切片正文与出处。"""
@@ -122,17 +131,42 @@ def make_kb_search_tool(login_user: dict, kb_ids: list[int],
 
         async def call(
                 self,
-                query: str,
+                query: str = "",
                 purpose: str = "",
-                kb_ids: list[int] | None = None,
-                top_k: int = 10,
+                kb_ids: Any = None,
+                top_k: Any = 5,
                 with_graph: bool = False,
                 graph_depth: int = 2,
                 graph_scale: int = 20,
+                **extra: Any,
         ):
             # purpose 是给用户读的工具行标题（schema 里声明供模型填），
-            # 检索本身不用它，收下即止
+            # 检索本身不用它，收下即止。
             _ = purpose
+            # 别名纠偏：模型常把 query 写成 question/keyword、把 kb_ids 写成 kb_id，
+            # 先认出来，省掉一次「入参错误」再重试的往返（长任务更顺）。
+            if not str(query or "").strip():
+                for alias in ("question", "keyword", "keywords", "text",
+                              "search_query", "search_term"):
+                    if extra.get(alias):
+                        query = extra[alias]
+                        break
+            if kb_ids in (None, "", [], ()):
+                for alias in ("kb_id", "kbId", "knowledge_base_ids", "kb"):
+                    if extra.get(alias) not in (None, "", [], ()):
+                        kb_ids = extra[alias]
+                        break
+            query = str(query or "").strip()
+            if not query:
+                # query 缺失不再让 call 抛 TypeError（那种报错模型看不懂该怎么改），
+                # 换成一句可执行的纠正提示。
+                return ToolChunk(
+                    content=[TextBlock(
+                        text='缺少 query：请以 {"query": "你的问题或关键词"} 调用 '
+                             'kb_search；只有要把检索限定到某个库时才再带 kb_ids'
+                             '（整数数组，取自工具描述的挂载清单）。')],
+                    state=ToolResultState.ERROR,
+                )
             if not backend_ready:
                 return ToolChunk(
                     content=[TextBlock(
@@ -145,11 +179,28 @@ def make_kb_search_tool(login_user: dict, kb_ids: list[int],
                     content=[TextBlock(text="当前会话没有挂载任何知识库。")],
                     state=ToolResultState.ERROR,
                 )
-            # 模型传的 kb_ids 与白名单 allowed 取交集：无权的自动卸载。
-            # 不传 = 全部白名单；传了但全无权 = 一个都没得查，直接结束不往下走。
-            wanted = [int(i) for i in (kb_ids or [])]
+            # kb_ids 容错归一：None/单个 int/字符串/数组都接，逐个转 int、非数字
+            # 丢弃；再与白名单 allowed 取交集，无权自动卸载。不传 = 全部白名单；
+            # 传了但全无权 = 一个都没得查，直接结束不往下走。
+            if kb_ids in (None, "", [], ()):
+                raw_ids: list = []
+            elif isinstance(kb_ids, (list, tuple, set)):
+                raw_ids = list(kb_ids)
+            else:
+                raw_ids = [kb_ids]
+            wanted: list[int] = []
+            for item in raw_ids:
+                try:
+                    wanted.append(int(str(item).strip()))
+                except (ValueError, TypeError):
+                    continue
             dropped = [i for i in wanted if i not in allowed]
             effective = [i for i in wanted if i in allowed]
+            # top_k 夹进 [1,20]（schema 已卡，这里双保险，兜住字符串/越界）
+            try:
+                top_k = max(1, min(int(top_k), 20))
+            except (ValueError, TypeError):
+                top_k = 5
             if not effective:
                 return ToolChunk(
                     content=[TextBlock(

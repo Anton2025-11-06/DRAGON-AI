@@ -233,19 +233,21 @@ async def _publish(turn_id: str, event_type: str, payload: dict) -> None:
 
 
 async def _publish_nudge_frame(turn_id: str, evt) -> bool:
-    """AutonomyGuard 的纠正提醒事件 → turn.nudge 帧；其余 hint 事件返回 False。
+    """自主性闸门 / 工具自愈的提醒事件 → turn.nudge 帧；其余 hint 事件返回 False。
 
     hint 事件不只闸门在发（运行时状态注入也发）：靠 source 认这条是谁塞的，
-    不是闸门的那类是内部校准信息，不进对话流。两条流水线（单智能体 / 编排）
+    不是这两类的是内部校准信息，不进对话流。两条流水线（单智能体 / 编排）
     共用这一处口径，免得实时帧在两处各自长出一套判定。
 
     本帧不落库、不进回放（理由见 harness_pubsub 的 EVT_TURN_NUDGE 注释）。
     """
     # 局部 import：harness_middlewares 带 agentscope，不能在模块顶层拉
     #（本文件 import 期只靠 common_* 与纯通道模块）
-    from service.service_harness.agent.harness_middlewares import NUDGE_SOURCE
+    from service.service_harness.agent.harness_middlewares import (
+        NUDGE_SOURCE, TOOL_RECOVERY_SOURCE,
+    )
 
-    if getattr(evt, "source", None) != NUDGE_SOURCE:
+    if getattr(evt, "source", None) not in (NUDGE_SOURCE, TOOL_RECOVERY_SOURCE):
         return False
     meta = getattr(evt, "metadata", None) or {}
     await _publish(turn_id, EVT_TURN_NUDGE, {
@@ -561,6 +563,13 @@ def _compose_user_message(message: str, attachments: list) -> str:
     return f"{text}\n\n{header}\n{block}" if text else f"{header}\n{block}"
 
 
+# 工具批次异常的自愈续跑已下沉到 on_reply 中间件 ToolErrorRecovery（见
+# service_harness/agent/harness_middlewares.py）：单智能体与编排流水线成员都经
+# build_agent 装配，异常在每个成员的 _reply 边界被接住并续跑，worker 消费循环
+# 看到的是一条连续事件流——不再在这里各自写一套 catch/补结果/reply_stream(None)。
+# 异常落库格式化用的 _flatten_exception 也从中间件 import（见 run_harness_turn）。
+
+
 async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                         model, workspace, mounted, *,
                         agent_id: str = None, system_prompt: str = None,
@@ -647,10 +656,13 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
             stream = agent.reply_stream(inputs)
 
             async def _consume_events() -> None:
-                """消费本轮事件：转帧发布 + 累积落库素材。
+                """消费本轮 reply_stream：转帧发布 + 累积落库素材。
 
-                停止不在这里查——外层 _run_with_stop_watch 会直接取消本协程此刻
-                正在 await 的那一次调用，长工具期间一个事件都不发也停得下来。
+                工具批次异常的自愈续跑已下沉到 on_reply 中间件 ToolErrorRecovery
+                （见 harness_middlewares）：异常在智能体内部被接住并续跑，这里看到的
+                是一条连续事件流；只有真正致命/超预算的错误才会冒到外层判 FAILED。
+                停止不在这里查——外层 _run_with_stop_watch 会直接取消本协程此刻正在
+                await 的那一次调用，长工具期间一个事件都不发也停得下来。
                 """
                 async for evt in stream:
                     if isinstance(evt, TextBlockDeltaEvent):
@@ -888,7 +900,10 @@ async def run_harness_turn(ctx: dict, turn_id: str, login_user: dict) -> None:
                 payload["pendingQuestions"] = result["pending"]
             await _publish(turn_id, EVT_TURN_INTERRUPTED, payload)
     except BaseException as e:  # noqa: BLE001  兼 CancelledError：取消也算没跑完
-        reason = f"{type(e).__name__}: {e}"[:1000]
+        # _flatten_exception 住在 on_reply 中间件那侧（带 agentscope，不模块顶层拉）；
+        # 它把 ExceptionGroup 的子异常摊平，保住被框架 str() 吞掉的真因。
+        from service.service_harness.agent.harness_middlewares import _flatten_exception
+        reason = _flatten_exception(e)[:1000]
         log.error("harness turn failed: turn={} {}", turn_id, reason)
         await HarnessSessionService.finish_turn(turn_id, TURN_FAILED, error=reason)
         try:

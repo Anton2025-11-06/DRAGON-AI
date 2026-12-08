@@ -35,7 +35,9 @@ from agentscope.tool import (
     TaskList, TaskUpdate, Toolkit, Write,
 )
 
-from service.service_harness.agent.harness_middlewares import AutonomyGuard
+from service.service_harness.agent.harness_middlewares import (
+    AutonomyGuard, ToolErrorRecovery,
+)
 from service.service_harness.agent.harness_prompts import (
     RUNTIME_STATE_TEMPLATE, render_base_prompt,
 )
@@ -50,6 +52,8 @@ AGENT_ID = "harness_agent"
 AGENT_NAME = "deep_explore"
 # 提前收敛的纠正提醒预算（次/轮）：用完仍坚持收尾就放行，见 AutonomyGuard
 MAX_CONTINUE_NUDGES = 3
+# 工具批次异常自愈续跑预算（次/轮）：用完仍失败就认败交外层判 FAILED，见 ToolErrorRecovery
+MAX_TOOL_RECOVERIES = 3
 
 
 def _injection_config() -> InjectionConfig:
@@ -242,8 +246,11 @@ async def build_agent(state: AgentState, workspace: Any, model: Any,
         model=model,
         state=state,
         toolkit=await build_toolkit(workspace, mounted_tools),
-        # 自主性闸门：清单未走完就想纯文本收尾时压掉结束事件、再推一轮
-        middlewares=[AutonomyGuard(max_nudges=MAX_CONTINUE_NUDGES)],
+        # 自主性闸门：清单未走完就想纯文本收尾时压掉结束事件、再推一轮；
+        # 工具批次异常自愈：捕获抛出、补 ERROR 结果、续跑让模型自行修复（单智能体
+        # 与编排流水线成员都经此装配，异常在成员 _reply 边界被接住，流水线看到连续流）
+        middlewares=[AutonomyGuard(max_nudges=MAX_CONTINUE_NUDGES),
+                     ToolErrorRecovery(max_recoveries=MAX_TOOL_RECOVERIES)],
         offloader=workspace,
         react_config=ReActConfig(max_iters=max_iters),
         injection_config=_injection_config(),

@@ -267,6 +267,9 @@ export function HarnessSubscribeUrl(turnId: string) {
 export function SandboxFiles(path = '/workspace') {
   return defHttp.get<SandboxFilesRep>('/api/harness/sandbox/files', {
     params: { path },
+    // 列目录要现取沙箱句柄（跨轮可能已自然暂停、需 reattach+resume），冷启动慢于
+    // 客户端默认 10s；超时即被 axios abort，面板只表现为「沙箱工作区加载失败」，放宽到 30s
+    timeout: 30_000,
   });
 }
 
