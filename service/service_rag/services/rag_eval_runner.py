@@ -16,10 +16,14 @@
 ----------
 - 外层 ``asyncio.Semaphore(EVAL_CONCURRENCY)`` 并发逐问答对做「召回+生成」（用户要求并发查询）；
   ragas 内部打分另有自己的并发，不在这一层控制。
+- 召回+生成阶段每完成一条就单独落库该条的 partial（答案/召回片段/两段耗时）并把 run.done_pairs
+  原子 +1、独立 commit：进度条与详情页因此能「一条条爬坡」，不必等整场跑完。已生成待打分的条
+  置 GENERATED（展开即可看答案与召回），五项得分仍等末尾整批打分后才有（用户选定保留整批打分）。
 - 单个问答对失败（没召回到资料、模型报错、没拿到分）只把该 item 置 FAILED + error，不整单失败。
-- run 的终态与计数只看**拿到分的条数**：至少一条出分就 DONE（done_pairs = 出分条数，
-  部分失败把条数与首条原因写进 run.error），一条都没出分就 FAILED。打分段整段不可用时，
+- run 的终态与计数只看**拿到分的条数**：至少一条出分就 DONE（收口时 done_pairs 按实际 DONE 条数
+  复核纠回，部分失败把条数与首条原因写进 run.error），一条都没出分就 FAILED。打分段整段不可用时，
   列表不能还顶着「已完成」，而「召回+生成成功」的条数不能当完成数用（那正是两边对不上的来源）。
+  爬坡期 done_pairs 短暂为「召回+生成完成数」，以收口时的出分数为准。
 - 计数回读库里的条项状态，不按本轮跑过的条累加：一个只补跑部分条项的 run 重跑时，
   之前已落结果的条项照样算数（与 _metric_avgs_map 只认 DONE 的口径一致）。
 """
@@ -35,6 +39,7 @@ from sqlalchemy import func, select, update
 from common.common_constants import rag_constant as RC
 from common.common_log.log_init import log
 from common.common_mysql.mysql import mysql_client
+from common.common_utils.unicode_util import fix_surrogates
 from service.service_rag.models.kb_entity import RagEvalItem, RagEvalRun
 from service.service_rag.schemas.rag_schema import RetrieveReq
 from service.service_rag.services import rag_settings as settings
@@ -87,7 +92,10 @@ async def _recall_and_generate(run: RagEvalRun, item: RagEvalItem, login_user: d
     rows = await runner.execute()
     took_recall_ms = int(runner.took_ms or 0)
 
-    contexts = [{"content": str(r.get("content") or ""),
+    # content 与 answer 都要先清掉落单代理字符：contexts 是 JSON 列，MySQL 写前会校验
+    # UTF-8，半截代理直接抛 (3140) Invalid JSON text 崩掉整行回填；同一份文本还会喂给
+    # ragas 打分的裁判调用（SDK 按 UTF-8 编码请求体），脏字符会让这一条整段打分失败。
+    contexts = [{"content": fix_surrogates(str(r.get("content") or "")),
                  "score": float(r.get("score") or 0.0),
                  "recall": str(r.get("recall") or "CHUNK"),
                  "kb_id": int(r.get("kb_id") or 0),
@@ -100,7 +108,7 @@ async def _recall_and_generate(run: RagEvalRun, item: RagEvalItem, login_user: d
 
     prompt = settings.build_rag_qa_prompt(item.question, context_text)
     t0 = time.perf_counter()
-    answer = await RagModelService.chat(gen_config, prompt)
+    answer = fix_surrogates(await RagModelService.chat(gen_config, prompt))
     took_generate_ms = int((time.perf_counter() - t0) * 1000)
     return {"contexts": contexts, "answer": answer,
             "took_recall_ms": took_recall_ms, "took_generate_ms": took_generate_ms}
@@ -216,10 +224,12 @@ async def execute(run_id: int) -> None:
                 status=RC.EVAL_STATUS_FAILED, error=reason,
                 total_latency_ms=int((time.perf_counter() - started) * 1000)))
             # 还没跑到的条项一并收口：详情里留着一行 PENDING 看着像还在排队，
-            # 而这一场其实已经不会再有人去跑它了
+            # 而这一场其实已经不会再有人去跑它了（爬坡期已写成 GENERATED 的条同样
+            # 不会再被打分回填，一并扫成 FAILED，否则整场失败后详情里会残留死态的「待打分」）
             await session.execute(update(RagEvalItem).where(
                 RagEvalItem.run_id == int(run_id),
-                RagEvalItem.status == RC.EVAL_ITEM_PENDING).values(
+                RagEvalItem.status.in_(
+                    [RC.EVAL_ITEM_PENDING, RC.EVAL_ITEM_GENERATED])).values(
                 status=RC.EVAL_ITEM_FAILED, error=reason))
             await session.commit()
 
@@ -235,7 +245,42 @@ async def _run(*, run: RagEvalRun, items: list[RagEvalItem], started: float) -> 
         await session.commit()
 
     sem = asyncio.Semaphore(max(1, RC.EVAL_CONCURRENCY))
+    # 逐条落库共持一把锁串行：done_pairs 原子自增 + 单行 update，既让进度爬坡，
+    # 又不让并发收尾的协程互相踩 run 行（同场最多 5 个协程几乎同时跑完）
+    persist_lock = asyncio.Lock()
     work: list[dict] = []
+
+    async def _persist_partial(entry: dict) -> None:
+        """召回+生成一完成就单独落这一条的 partial（答案/上下文/两段耗时）并给进度 +1。
+
+        与末尾的整批打分回填分开提交：这里只让人实时看到「这一对已跑完、能展开看答案
+        与召回」，五项得分要等 ragas 整批算完才有（用户选定保留整批打分）。成功→
+        GENERATED（待打分），失败→FAILED；done_pairs 两种都算「处理过 +1」，run 收口
+        时再用实际出分（DONE）条数复核纠回。DB 写放在 sem 外，不占召回/生成的并发槽。
+        """
+        item = entry["item"]
+        sample = entry["sample"]
+        values = {
+            "generated_answer": (entry.get("answer") if sample else None),
+            "contexts": (entry.get("contexts") if sample else None),
+            "took_recall_ms": int(entry.get("took_recall_ms") or 0),
+            "took_generate_ms": int(entry.get("took_generate_ms") or 0),
+        }
+        if sample is not None:
+            values["status"] = RC.EVAL_ITEM_GENERATED
+            values["error"] = None
+        else:
+            values["status"] = RC.EVAL_ITEM_FAILED
+            values["error"] = entry.get("error")
+        async with persist_lock:
+            async with mysql_client.get_session() as session:
+                await session.execute(update(RagEvalItem).where(
+                    RagEvalItem.item_id == item.item_id).values(**values))
+                # 完成一条（无论成败）进度 +1：列表达式原子自增，避开读改写的并发竞态
+                await session.execute(update(RagEvalRun).where(
+                    RagEvalRun.run_id == run_id).values(
+                    done_pairs=RagEvalRun.done_pairs + 1))
+                await session.commit()
 
     async def _one(item: RagEvalItem) -> None:
         entry = {"item": item, "sample": None, "error": None,
@@ -251,7 +296,10 @@ async def _run(*, run: RagEvalRun, items: list[RagEvalItem], started: float) -> 
                     "reference": item.reference or "",
                 }
             except Exception as e:  # noqa: BLE001  单对失败只记在这一行
-                entry["error"] = str(e)[:1000]
+                # error 会写进 VARCHAR 列并可能拼进 run.error，模型报错原文里若带脏
+                # 代理字符同样过不了 MySQL 的 UTF-8 校验，落库前先清一遍
+                entry["error"] = fix_surrogates(str(e)[:1000])
+        await _persist_partial(entry)
         work.append(entry)
 
     await asyncio.gather(*[_one(i) for i in items])
@@ -271,7 +319,7 @@ async def _run(*, run: RagEvalRun, items: list[RagEvalItem], started: float) -> 
         except Exception as e:  # noqa: BLE001  打分段失败不推翻召回与生成
             log.error("RAGAS 打分失败: run_id={}: {}", run_id, e)
             for w in scored:
-                w["error"] = f"打分失败：{str(e)[:400]}"
+                w["error"] = fix_surrogates(f"打分失败：{str(e)[:400]}")
             score_rows = []
         took_score_total_ms = int((time.perf_counter() - t0) * 1000)
 

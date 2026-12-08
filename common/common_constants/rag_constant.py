@@ -689,16 +689,19 @@ EVAL_STATUS_RUNNING = "RUNNING"    # worker 已开始跑（召回/生成/打分�
 EVAL_STATUS_DONE = "DONE"          # 终态：至少一条拿到分（部分条项失败不整单 FAILED，失败条数与原因写进 run.error）
 EVAL_STATUS_FAILED = "FAILED"      # 终态：整体失败（入队失败、worker 任务抛错/被取消，或一条都没拿到分；进程被硬杀不做看门狗，RUNNING 保持可见）
 EVAL_STATUS_ALL = [EVAL_STATUS_PENDING, EVAL_STATUS_RUNNING, EVAL_STATUS_DONE, EVAL_STATUS_FAILED]
+# 条项状态（tb_rag_eval_item.status）——必须先于下面的标签字典，EVAL_STATUS_LABELS 会引用 GENERATED
+EVAL_ITEM_PENDING = "PENDING"      # 建 run 时落库的初始态
+EVAL_ITEM_GENERATED = "GENERATED"  # 召回+生成已逐条回填，等末尾整批打分（爬坡中间态）
+EVAL_ITEM_DONE = "DONE"            # 召回+生成+打分都跑通（个别指标缺值用 NULL 表达，不影响本条算完成）
+EVAL_ITEM_FAILED = "FAILED"        # 本条失败（5 指标全 NULL + error）；整场失败时没跑到的条也收到这里
 EVAL_STATUS_LABELS = {
     EVAL_STATUS_PENDING: "排队中",
     EVAL_STATUS_RUNNING: "评测中",
     EVAL_STATUS_DONE: "已完成",
     EVAL_STATUS_FAILED: "失败",
+    # 条项专用的中间态（run 不会取此值）：爬坡期已生成待打分，借这张表给详情条项出标签
+    EVAL_ITEM_GENERATED: "待打分",
 }
-# 条项状态（tb_rag_eval_item.status）
-EVAL_ITEM_PENDING = "PENDING"      # 建 run 时落库的初始态
-EVAL_ITEM_DONE = "DONE"            # 召回+生成+打分都跑通（个别指标缺值用 NULL 表达，不影响本条算完成）
-EVAL_ITEM_FAILED = "FAILED"        # 本条失败（5 指标全 NULL + error）；整场失败时没跑到的条也收到这里
 
 # 五大指标（列名与 ragas metric 名一一对应，前端表头按这个序）
 EVAL_METRIC_FAITHFULNESS = "faithfulness"

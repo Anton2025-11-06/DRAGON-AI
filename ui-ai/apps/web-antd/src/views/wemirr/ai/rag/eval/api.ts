@@ -40,11 +40,14 @@ export const EVAL_STATUS_COLORS: Record<string, string> = {
   RUNNING: 'processing',
   DONE: 'success',
   FAILED: 'error',
+  // 条项爬坡中间态（待打分）：已生成待整批打分，给个区别于灰色的告警色
+  GENERATED: 'warning',
 };
 
 /** 条项状态 */
 export const EVAL_ITEM_LABELS: Record<string, string> = {
   PENDING: '待评测',
+  GENERATED: '待打分',
   DONE: '已完成',
   FAILED: '失败',
 };

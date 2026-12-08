@@ -392,7 +392,11 @@ function runBarPercent(record: EvalRunResp): number {
 
 /** 条色跟着状态走，避免出现「绿标签配红条」这种自相矛盾的行 */
 function runBarClass(record: EvalRunResp): string {
-  if (record.status === 'RUNNING') return 'is-running';
+  // 跑动中一旦有逐条回填的进度，就画真实爬坡的确定填充（is-progress）；
+  // 刚取走还没跑完一条时才用不定滑动块（is-running）表示「在跑」
+  if (record.status === 'RUNNING') {
+    return record.donePairs > 0 ? 'is-running is-progress' : 'is-running';
+  }
   // 排队中：worker 还没取走，给一条空轨而不是流动条（流动会被读成「已经在跑了」）
   if (record.status === 'PENDING') return 'is-queued';
   if (record.status === 'FAILED') return 'is-failed';
@@ -478,6 +482,20 @@ async function openDetail(runId: number) {
     detail.value = await EvalRunDetail(runId);
   } catch (error: any) {
     message.error(error?.message || '加载详情失败');
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+// 详情不轮询（与列表同口径），跑动中靠这个手动重拉：召回+生成阶段每完成一条就
+// 单独落库，刷新能看到 donePairs 爬坡、一条条问答从「待打分」变已出分
+async function refreshDetail() {
+  if (!detail.value) return;
+  detailLoading.value = true;
+  try {
+    detail.value = await EvalRunDetail(detail.value.runId);
+  } catch (error: any) {
+    message.error(error?.message || '刷新详情失败');
   } finally {
     detailLoading.value = false;
   }
@@ -586,7 +604,7 @@ onMounted(() => {
                 :class="runBarClass(record as EvalRunResp)"
               >
                 <div
-                  v-if="!isRunInFlight(record as EvalRunResp)"
+                  v-if="record.donePairs > 0"
                   class="run-progress-fill"
                   :style="{ width: `${runBarPercent(record as EvalRunResp)}%` }"
                 ></div>
@@ -747,6 +765,14 @@ onMounted(() => {
                 {{ detail.items?.length || 0 }} 条，展开行可查看答案与召回片段
               </p>
             </div>
+            <Button
+              size="small"
+              :loading="detailLoading"
+              @click="refreshDetail"
+            >
+              <template #icon><ReloadOutlined /></template>
+              刷新
+            </Button>
           </div>
 
           <Table
@@ -1357,6 +1383,15 @@ onMounted(() => {
   animation: run-progress-slide 1.2s ease-in-out infinite;
 }
 
+/* 跑动中已有逐条回填的进度：用确定宽度的蓝色填充爬坡，收起不定滑动块 */
+.run-progress.is-running .run-progress-fill {
+  background: #1677ff;
+}
+
+.run-progress.is-progress::after {
+  display: none;
+}
+
 .detail-alert {
   margin: 16px 0 12px;
 }
@@ -1467,6 +1502,10 @@ onMounted(() => {
 }
 
 .item-table-heading {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  justify-content: space-between;
   margin: 0 0 10px;
 }
 
