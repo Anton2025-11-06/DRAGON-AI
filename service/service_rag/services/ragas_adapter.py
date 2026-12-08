@@ -35,6 +35,7 @@ True 且全库无人传 False，0.4.3 逐文件核对）全程只碰异步版，
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
@@ -49,6 +50,22 @@ from common.common_model.model_types import ModelConfig
 from service.service_rag.services.rag_model import RagModelService
 
 
+
+
+@dataclass
+class ScoringStats:
+    """一场打分的模型调用计量（聚合到 run 级）：裁判调用次数/累计耗时、向量调用次数/累计耗时。
+
+    五个指标内部都不是 1 次调用而是按内容规模扇出的很多次（context_precision 逐
+    召回片串行、faithfulness/correctness 逐 claim），ragas 把 (行×指标) 丢进自己
+    的 executor 并发跑——没法可靠拆到「某一行」，所以这里按整批累计，由上层除以
+    行数得到每条均值。累计耗时是各次调用的时长相加（并发下会重叠，反映的是模型侧总开销
+    而非墙钟），墙钟另取。
+    """
+    llm_calls: int = 0
+    llm_total_ms: int = 0
+    embed_calls: int = 0
+    embed_total_ms: int = 0
 
 
 def _split_messages(messages: Sequence[BaseMessage]) -> tuple[str, str]:
@@ -87,6 +104,9 @@ class RagasChatModel(BaseChatModel):
     model_id: int = 0
     label: str = "评测模型"
     config: Optional[ModelConfig] = Field(default=None)
+    # 用 Any 而非 ScoringStats：pydantic v2 对 dataclass 字段可能重建副本，会让自增
+    # 落在副本上、runner 侧的 stats 拿不到计数；Any 则按引用原样存，保证累加回传。
+    stats: Any = Field(default=None)
 
     @property
     def _llm_type(self) -> str:  # langchain 要求的一个标识，仅用于日志与序列化
@@ -103,7 +123,14 @@ class RagasChatModel(BaseChatModel):
                          run_manager: Any = None, **kwargs: Any) -> ChatResult:
         system, prompt = _split_messages(messages)
         config = await _resolve_config(self.model_id, self.label, self.config)
-        text = await RagModelService.chat(config, prompt, system=(system or None))
+        t0 = time.perf_counter()
+        # 非流式打分强制关思考：显式传 thinking=False，不依赖底层默认值（换 provider 也稳）。
+        #   是否真的外发 enable_thinking=False 由模型层 _thinking_kwargs 按 supports_thinking
+        #   闸门决定（只给登记了思考能力的模型下发，未登记的传了也是 {}，不会 400）。
+        text = await RagModelService.chat(config, prompt, system=(system or None), thinking=False)
+        if self.stats is not None:
+            self.stats.llm_calls += 1
+            self.stats.llm_total_ms += int((time.perf_counter() - t0) * 1000)
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content=text))])
 
 
@@ -121,6 +148,7 @@ class RagasEmbeddings(Embeddings):
     model_id: int = 0
     label: str = "向量模型"
     config: Optional[ModelConfig] = None
+    stats: Optional[ScoringStats] = None
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         # langchain-core 1.x 把同步 embed_documents / embed_query 也列为抽象方法：
@@ -143,11 +171,21 @@ class RagasEmbeddings(Embeddings):
 
     async def _aembed_documents(self, texts: list[str]) -> list[list[float]]:
         config = await _resolve_config(self.model_id, self.label, self.config)
-        return await RagModelService.embed_texts(config, list(texts or []))
+        t0 = time.perf_counter()
+        out = await RagModelService.embed_texts(config, list(texts or []))
+        if self.stats is not None:
+            self.stats.embed_calls += 1
+            self.stats.embed_total_ms += int((time.perf_counter() - t0) * 1000)
+        return out
 
     async def _aembed_query(self, text: str) -> list[float]:
         config = await _resolve_config(self.model_id, self.label, self.config)
-        return await RagModelService.embed_query(config, text)
+        t0 = time.perf_counter()
+        out = await RagModelService.embed_query(config, text)
+        if self.stats is not None:
+            self.stats.embed_calls += 1
+            self.stats.embed_total_ms += int((time.perf_counter() - t0) * 1000)
+        return out
 
     async def aembed_documents(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
         return await self._aembed_documents(texts)
@@ -158,21 +196,23 @@ class RagasEmbeddings(Embeddings):
 
 
 def build_judge_llm(model_id: int, *, label: str = "裁判模型",
-                    config: Optional[ModelConfig] = None):
-    """裁判 / 相似度打分用的 RAGAS LLM 包装（text_to_text 模型）。"""
+                    config: Optional[ModelConfig] = None,
+                    stats: Optional[ScoringStats] = None):
+    """裁判 / 相似度打分用的 RAGAS LLM 包装（text_to_text 模型；带 stats 则同步计数调用次数与耗时）。"""
     from ragas.llms import LangchainLLMWrapper
 
     return LangchainLLMWrapper(RagasChatModel(
-        model_id=int(model_id or 0), label=label, config=config))
+        model_id=int(model_id or 0), label=label, config=config, stats=stats))
 
 
 def build_embeddings(model_id: int, *, label: str = "向量模型",
-                     config: Optional[ModelConfig] = None):
-    """answer_relevancy 相似度用的 RAGAS Embeddings 包装（文本向量模型）。"""
+                     config: Optional[ModelConfig] = None,
+                     stats: Optional[ScoringStats] = None):
+    """answer_relevancy 相似度用的 RAGAS Embeddings 包装（文本向量模型；带 stats 则同步计数）。"""
     from ragas.embeddings import LangchainEmbeddingsWrapper
 
     return LangchainEmbeddingsWrapper(RagasEmbeddings(
-        model_id=int(model_id or 0), label=label, config=config))
+        model_id=int(model_id or 0), label=label, config=config, stats=stats))
 
 
 def build_relevancy_metric():

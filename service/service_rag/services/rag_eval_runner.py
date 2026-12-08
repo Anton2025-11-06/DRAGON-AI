@@ -11,6 +11,9 @@
 3. **打分**：汇总所有问答对的 ``SingleTurnSample`` 交给 ``ragas.evaluate``，五个指标一次算完
    （裁判模型 + 相似度模型都是页选的）。ragas 是同步接口且内部自起事件循环，放
    ``asyncio.to_thread`` 里跑；适配层带着主管线解析好的 config，打分线程不碰 MySQL。
+   裁判调用在非流式路径**强制关思考**（由适配层显式传 thinking=False，是否真外发
+   enable_thinking=False 取决于模型层对 supports_thinking 的闸门）；收口前打一条「分段
+   耗时 + 裁判/向量调用次数」日志，便于定位五个指标里慢在哪条腿。
 
 并发与容错
 ----------
@@ -44,7 +47,7 @@ from service.service_rag.models.kb_entity import RagEvalItem, RagEvalRun
 from service.service_rag.schemas.rag_schema import RetrieveReq
 from service.service_rag.services import rag_settings as settings
 from service.service_rag.services.ragas_adapter import (
-    build_embeddings, build_judge_llm, build_relevancy_metric)
+    ScoringStats, build_embeddings, build_judge_llm, build_relevancy_metric)
 from service.service_rag.services.rag_model import RagModelService
 from service.service_rag.services.retrieval_service import RagRetrievalService, qa_context
 
@@ -114,7 +117,8 @@ async def _recall_and_generate(run: RagEvalRun, item: RagEvalItem, login_user: d
             "took_recall_ms": took_recall_ms, "took_generate_ms": took_generate_ms}
 
 
-async def _score_samples(samples: list[dict], judge_config, embed_config) -> list[dict]:
+async def _score_samples(samples: list[dict], judge_config, embed_config,
+                         stats: Optional[ScoringStats] = None) -> list[dict]:
     """把问答对交给 ragas 打分（走 ``aevaluate``，就跑在 worker 当前这个事件循环里）。
 
     不是「同步接口另起一个 loop」：正因为同循环，指标里的 ``await`` 才能直接复用本仓绑在
@@ -154,8 +158,8 @@ async def _score_samples(samples: list[dict], judge_config, embed_config) -> lis
               (_LLMContextRecall(), RC.EVAL_METRIC_CONTEXT_RECALL),
               (_AnswerCorrectness(), RC.EVAL_METRIC_ANSWER_CORRECTNESS)]
     metrics = [m for m, _ in wanted]
-    llm = build_judge_llm(0, label="裁判模型", config=judge_config)
-    embeddings = build_embeddings(0, label="相似度向量模型", config=embed_config)
+    llm = build_judge_llm(0, label="裁判模型", config=judge_config, stats=stats)
+    embeddings = build_embeddings(0, label="相似度向量模型", config=embed_config, stats=stats)
     result = await aevaluate(dataset, metrics=metrics, llm=llm, embeddings=embeddings,
                              run_config=RunConfig(
                                  timeout=max(1.0, float(RC.EVAL_SCORE_TIMEOUT))))
@@ -302,7 +306,9 @@ async def _run(*, run: RagEvalRun, items: list[RagEvalItem], started: float) -> 
         await _persist_partial(entry)
         work.append(entry)
 
+    phase1_started = time.perf_counter()
     await asyncio.gather(*[_one(i) for i in items])
+    phase1_wall_ms = int((time.perf_counter() - phase1_started) * 1000)
     # gather 完成顺序不定，按 item_id 复原与入参同序（打分结果逐行回填要对得上）
     order = {it.item_id: idx for idx, it in enumerate(items)}
     work.sort(key=lambda w: order.get(w["item"].item_id, 0))
@@ -310,18 +316,36 @@ async def _run(*, run: RagEvalRun, items: list[RagEvalItem], started: float) -> 
     scored = [w for w in work if w["sample"] is not None]
     score_rows: list[dict] = []
     took_score_total_ms = 0
+    stats = ScoringStats()
     if scored:
         judge_config = await RagModelService.require_config(run.judge_model_id, "裁判模型")
         embed_config = await RagModelService.require_config(run.embed_model_id, "相似度向量模型")
         t0 = time.perf_counter()
         try:
-            score_rows = await _score_samples([w["sample"] for w in scored], judge_config, embed_config)
+            score_rows = await _score_samples([w["sample"] for w in scored], judge_config,
+                                              embed_config, stats=stats)
         except Exception as e:  # noqa: BLE001  打分段失败不推翻召回与生成
             log.error("RAGAS 打分失败: run_id={}: {}", run_id, e)
             for w in scored:
                 w["error"] = fix_surrogates(f"打分失败：{str(e)[:400]}")
             score_rows = []
         took_score_total_ms = int((time.perf_counter() - t0) * 1000)
+        # 分段耗时 + 裁判调用计数：把「慢在哪」摊开——召回段/生成段各自的累计时长、
+        # 召回+生成墙钟、打分段墙钟；打分段再拆裁判/向量各自的调用数与累计时长
+        # （并发下累计时长反映模型侧总开销而非墙钟），每条均值直接暴露
+        # context_precision 这类逐召回片扇出的量级。
+        per_row_llm = round(stats.llm_calls / len(scored), 1)
+        avg_llm_ms = int(stats.llm_total_ms / stats.llm_calls) if stats.llm_calls else 0
+        log.info("评测分段耗时: run_id={} 打分行={}/{} 并发={} 召回累计={}ms 生成累计={}ms "
+                 "召回+生成墙钟={}ms 打分墙钟={}ms 裁判调用={}次(每条≈{}次,累计={}ms,均={}ms/次) "
+                 "向量调用={}次(累计={}ms) 裁判关思考={}",
+                 run_id, len(scored), len(items), max(1, RC.EVAL_CONCURRENCY),
+                 sum(int(w.get("took_recall_ms") or 0) for w in work),
+                 sum(int(w.get("took_generate_ms") or 0) for w in work),
+                 phase1_wall_ms, took_score_total_ms,
+                 stats.llm_calls, per_row_llm, stats.llm_total_ms, avg_llm_ms,
+                 stats.embed_calls, stats.embed_total_ms,
+                 bool(getattr(judge_config, "supports_thinking", False)))
 
     per_score_ms = int(took_score_total_ms / len(scored)) if scored else 0
 
