@@ -1,0 +1,16 @@
+#Nacos
+docker run -d   --name nacos-standalone   --network dragon-ai   -p 8080:8080   -p 8848:8848   -p 9848:9848   -v /data/nacos-logs:/home/nacos/logs   -v /data/nacos-data:/home/nacos/data   -e PREFER_HOST_MODE=ip   -e MODE=standalone   -e NACOS_AUTH_ENABLE=true   -e NACOS_AUTH_SYSTEM_TYPE=nacos   -e NACOS_AUTH_IDENTITY_KEY=serverIdentity   -e NACOS_AUTH_IDENTITY_VALUE=security   -e NACOS_AUTH_TOKEN=VGhpc0lzTXlDdXN0b21TZWNyZXRLZXkwMTIzNDU2Nzg=   -e NACOS_AUTH_TOKEN_EXPIRE_SECONDS=18000   lpshubd8c3xdtgach7.xuanyuan.run/nacos/nacos-server:v2.5.3
+
+#ES
+docker run -d \
+--name elasticsearch \
+--net dragon-ai \
+-p 9200:9200 -p 9300:9300 \
+-e "discovery.type=single-node" \
+-e "xpack.security.enabled=false" \
+-e "xpack.security.enrollment.enabled=false" \
+-e "ES_JAVA_OPTS=-Xms512m -Xmx512m" \
+lpshubd8c3xdtgach7.xuanyuan.run/library/elasticsearch:9.5.3
+
+#NEO4J
+docker run   -d  --publish=7474:7474 --publish=7687:7687   -e NEO4J_AUTH=neo4j/Jzh@616294  --volume=/data/neo4j:/data     lpshubd8c3xdtgach7.xuanyuan.run/library/neo4j:5.26.31-community-ubi10

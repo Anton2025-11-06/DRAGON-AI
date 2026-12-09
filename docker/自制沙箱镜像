@@ -54,4 +54,17 @@ ENV PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN ${GATEWAY_VENV}/bin/playwright install chromium
 
+# 上面内容写入到customSandbox.file文件，执行下行命令，构建镜像
 # docker build -f customSandbox.file -t sandbox-python:3.12.15-slim-full-pre-v2 .
+
+# 拉取opensandbox-server启动需要的镜像
+sudo docker pull lpshubd8c3xdtgach7.xuanyuan.run/library/python:3.12.15-slim;
+sudo docker pull lpshubd8c3xdtgach7.xuanyuan.run/opensandbox/execd:release-1.1.1;
+sudo docker pull lpshubd8c3xdtgach7.xuanyuan.run/opensandbox/code-interpreter:v1.1.0;
+sudo docker pull lpshubd8c3xdtgach7.xuanyuan.run/opensandbox/egress:release-1.1.1;
+
+# 初始化opensandbox-server配置文件，修改sandbox.toml的配置，和镜像源
+uvx opensandbox-server init-config ~/.sandbox.toml --example docker
+
+# 后台启动opensandbox-server
+nohup uvx opensandbox-server > opensandbox.log 2>&1 &
