@@ -461,6 +461,21 @@ function docName(d: DocumentResp) {
 }
 
 /**
+ * 名称列尾部的文件类型后缀：title 常被改成不带后缀的标题，光看名字分不出是什么文件。
+ * 优先取后端下发的 fileExt，退回从原始文件名末段推导（无点、隐藏文件 .gitignore 都不算后缀）。
+ */
+function docExt(d: DocumentResp) {
+  let raw = (d.fileExt || '').trim().replace(/^\./, '');
+  if (!raw) {
+    const name = d.fileName || '';
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0) return '';
+    raw = name.slice(dot + 1);
+  }
+  return raw.toLowerCase().slice(0, 8);
+}
+
+/**
  * 列按库类型算：媒体型不给切片列与图谱列（需求：图片/音视频列表页删掉图谱相关元素、切片字段不需要）。
  * 时长并入「大小」列而不是单开一列：只有音视频型有值，单开一列在文档库与图片库里是一片空列。
  */
@@ -648,7 +663,7 @@ const rowSelection = computed<any>(() => ({
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'title'">
-            <!-- 名称截断成一行，完整名称交给悬停 Tooltip -->
+            <!-- 名称截断成一行，完整名称交给悬停 Tooltip；尾部固定显示文件类型后缀 -->
             <div class="doc-name-cell">
               <Tooltip :title="docName(record as DocumentResp)">
                 <a
@@ -662,6 +677,9 @@ const rowSelection = computed<any>(() => ({
                   docName(record as DocumentResp)
                 }}</span>
               </Tooltip>
+              <Tag v-if="docExt(record as DocumentResp)" class="doc-ext">
+                {{ docExt(record as DocumentResp) }}
+              </Tag>
             </div>
           </template>
           <template v-else-if="column.key === 'fileSize'">
@@ -906,6 +924,18 @@ const rowSelection = computed<any>(() => ({
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 文件类型后缀标签：固定不被名称挤掉（flex 0 0 auto），置灰不抢主体名称的焦点 */
+.doc-ext {
+  flex: 0 0 auto;
+  margin-inline-end: 0;
+  font-size: 11px;
+  line-height: 18px;
+  text-transform: uppercase;
+  color: var(--text-color-secondary, #8c8c8c);
+  background: var(--component-background-light, #f5f6f8);
+  border-color: var(--border-color, #e8ebf0);
 }
 
 /* 进度列保留阶段辨识度，但限制轨道宽度，避免挤压名称与操作列 */

@@ -268,7 +268,7 @@ const STRATEGY_META: Record<string, { desc: string; scene: string }> = {
     scene: '制度、教材、技术文档等有清晰标题层级的内容。',
   },
   composite: {
-    desc: '按文件名/文件类型配多条规则（越靠前优先级越高），每个文件命中哪条就用对应策略切。',
+    desc: '按文件名/文件类型配多条规则（越靠前优先级越高），每行还能单独指定该子策略的分隔符 / 标题层级等参数。',
     scene:
       '一个库里混着不同格式、需要分而治之：PDF 按页、Word 按标题、Excel 带表头，一条策略盖不住整库。',
   },
@@ -353,6 +353,7 @@ function addCompositeRule() {
     match: 'filename',
     value: '',
     strategy: 'delimiter',
+    params: {},
   });
 }
 function removeCompositeRule(idx: number) {
@@ -360,6 +361,10 @@ function removeCompositeRule(idx: number) {
 }
 function onCompositeMatchChange(rule: Record<string, any>) {
   rule.value = rule.match === 'ext' ? [] : '';
+}
+// 换子策略就清掉上一策略遗留的参数，避免把 title_level 之类的脏值带进delimiter行
+function onCompositeStrategyChange(rule: Record<string, any>) {
+  rule.params = {};
 }
 // 行编辑实时写回 chunkConfig.composite_rules（剥掉 uid），提交即带这份规则
 watch(
@@ -377,6 +382,7 @@ function loadCompositeRules(stored: any) {
       match: r?.match === 'ext' ? 'ext' : 'filename',
       value: r?.match === 'ext' ? [...(r?.value || [])] : r?.value || '',
       strategy: r?.strategy || 'delimiter',
+      params: { ...(r?.params || {}) },
     }),
   );
 }
@@ -1088,9 +1094,11 @@ async function handleSubmit() {
               <div v-if="chunkStrategy === 'composite'" class="composite-editor">
                 <div class="composite-head">
                   <span class="composite-col-drag"></span>
+                  <span class="composite-priority">序</span>
                   <span class="composite-col-mode">匹配模式</span>
                   <span class="composite-col-val">匹配内容</span>
                   <span class="composite-col-str">分块策略</span>
+                  <span class="composite-col-param">策略参数</span>
                   <span class="composite-col-op"></span>
                 </div>
                 <draggable
@@ -1128,7 +1136,52 @@ async function handleSubmit() {
                         v-model:value="rule.strategy"
                         :options="singleStrategyOptions"
                         class="composite-col-str"
+                        @change="onCompositeStrategyChange(rule)"
                       />
+                      <!-- 第四列：随所选子策略切换的参数；留空即沿用上方全局分块配置 -->
+                      <div class="composite-col-param">
+                        <Select
+                          v-if="rule.strategy === 'delimiter'"
+                          v-model:value="rule.params.separators"
+                          mode="tags"
+                          placeholder="分隔符，回车添加"
+                          style="width: 100%"
+                        />
+                        <InputNumber
+                          v-else-if="rule.strategy === 'title'"
+                          v-model:value="rule.params.title_level"
+                          :max="3"
+                          :min="1"
+                          placeholder="层级 1~3"
+                          style="width: 100%"
+                        />
+                        <Input
+                          v-else-if="rule.strategy === 'regex'"
+                          v-model:value="rule.params.regex_pattern"
+                          placeholder="切分正则，如 第.+章"
+                        />
+                        <InputNumber
+                          v-else-if="rule.strategy === 'semantic'"
+                          v-model:value="rule.params.semantic_threshold"
+                          :max="1"
+                          :min="0"
+                          :step="0.05"
+                          placeholder="阈值 0~1"
+                          style="width: 100%"
+                        />
+                        <Select
+                          v-else-if="rule.strategy === 'excel'"
+                          v-model:value="rule.params.keep_table_header"
+                          :options="[
+                            { label: '附带表头', value: true },
+                            { label: '不附带', value: false },
+                          ]"
+                          allow-clear
+                          placeholder="表头"
+                          style="width: 100%"
+                        />
+                        <span v-else class="composite-no-param">无需额外参数</span>
+                      </div>
                       <Button
                         type="text"
                         danger
@@ -1146,7 +1199,7 @@ async function handleSubmit() {
                     <PlusOutlined /> 添加规则
                   </Button>
                   <span class="hint">
-                    越靠上的规则优先级越高；未命中任何规则的文件按该类型建议策略切分。
+                    越靠上优先级越高；第四列留空即沿用上方全局分块配置，未命中任何规则按该类型建议策略切分。
                   </span>
                 </div>
               </div>
@@ -1696,16 +1749,26 @@ async function handleSubmit() {
 }
 
 .composite-col-mode {
-  flex: 0 0 150px;
+  flex: 0 0 130px;
 }
 
 .composite-col-val {
-  flex: 1 1 auto;
-  min-width: 0;
+  flex: 1 1 120px;
+  min-width: 110px;
 }
 
 .composite-col-str {
-  flex: 0 0 150px;
+  flex: 0 0 130px;
+}
+
+.composite-col-param {
+  flex: 1 1 150px;
+  min-width: 130px;
+}
+
+.composite-no-param {
+  font-size: 12px;
+  color: var(--text-color-secondary, #b0b4bb);
 }
 
 .composite-col-op {

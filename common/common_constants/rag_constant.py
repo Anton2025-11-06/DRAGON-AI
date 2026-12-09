@@ -323,6 +323,18 @@ MAX_COMPOSITE_RULES = 20
 COMPOSITE_MATCH_FILENAME = "filename"
 COMPOSITE_MATCH_EXT = "ext"
 COMPOSITE_MATCH_MODES = [COMPOSITE_MATCH_FILENAME, COMPOSITE_MATCH_EXT]
+# 每条组合规则可覆盖的子策略参数（结构性参数，留空即沿用全局 chunk_config）
+#   单一策略本身依赖的这些参数，过去整库只能配一份；组合分块下每行可按自己的文件形态调，
+#   例如同样选 title，pdf 手册按 2 级、docx 合同按 3 级。fixed/page 无结构性参数（长度/重叠走全局）。
+COMPOSITE_PARAM_FIELDS = {
+    CHUNK_FIXED: [],
+    CHUNK_DELIMITER: ["separators"],       # 用哪些分隔符
+    CHUNK_TITLE: ["title_level"],          # 按哪一级标题切
+    CHUNK_PAGE: [],
+    CHUNK_SEMANTIC: ["semantic_threshold"],  # 相似度断开阈值
+    CHUNK_EXCEL: ["keep_table_header"],    # 是否强制附带表头
+    CHUNK_REGEX: ["regex_pattern"],        # 切分正则
+}
 
 CHUNK_STRATEGIES_ALL = [CHUNK_FIXED, CHUNK_DELIMITER, CHUNK_TITLE, CHUNK_PAGE,
                         CHUNK_SEMANTIC, CHUNK_EXCEL, CHUNK_REGEX, CHUNK_COMPOSITE]
@@ -366,7 +378,8 @@ CHUNK_CONFIG_DEFAULTS = {
     "title_path": True,                 # 面包屑前缀：同时写进向量文本与展示正文（切片带章节出处更好定位）
     "semantic_threshold": 0.5,          # semantic 策略：相邻句相似度低于此值断开
     # composite 策略：按优先级排列的组合规则（越靠前越优先），逐文件命中第一条匹配的其子策略
-    #   每项 {match: filename|ext, value: 关键字(str)|扩展名列表(list), strategy: 单一策略名}
+    #   每项 {match: filename|ext, value: 关键字(str)|扩展名列表(list), strategy: 单一策略名,
+    #        params: 该子策略的参数（见 COMPOSITE_PARAM_FIELDS，留空走全局）}
     "composite_rules": [],
     # 通用增强（SPEC §7.5 末）：图表/表格/图片的前后文补齐
     "context_augment": {"enabled": False, "before": 120, "after": 120},

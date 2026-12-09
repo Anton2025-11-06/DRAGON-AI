@@ -165,8 +165,8 @@ class ChunkConfig:
         aug = self.context_augment or {}
         return (int(aug.get("before") or 0), int(aug.get("after") or 0))
 
-    @staticmethod
-    def _composite_rules(value: Any) -> list[dict]:
+    @classmethod
+    def _composite_rules(cls, value: Any) -> list[dict]:
         """组合分块规则归一：只留匹配模式合法、子策略是单一策略的行（越靠前后越优先）。"""
         if not isinstance(value, (list, tuple)):
             return []
@@ -192,16 +192,44 @@ class ChunkConfig:
                         exts.append(e)
                 if exts:
                     out.append({"match": RC.COMPOSITE_MATCH_EXT, "value": exts,
-                                "strategy": strat})
+                                "strategy": strat,
+                                "params": cls._composite_params(strat, raw.get("params"))})
             else:
                 kw = str(raw.get("value") or "").strip()
                 if kw:
                     out.append({"match": RC.COMPOSITE_MATCH_FILENAME, "value": kw,
-                                "strategy": strat})
+                                "strategy": strat,
+                                "params": cls._composite_params(strat, raw.get("params"))})
         return out[:RC.MAX_COMPOSITE_RULES]
 
-    def resolve_composite(self, name: str = "", ext: str = "") -> str:
-        """组合分块逐文件择优：自上而下取第一条命中的规则子策略，全不中按扩展名建议兼底。
+    @classmethod
+    def _composite_params(cls, strat: str, raw: Any) -> dict:
+        """组合规则里该子策略的参数：只留白名单字段且非空者，空值不覆盖全局配置。
+
+        用户在第四列没填的参数不会写进 params，命中时该文件仍用全局 chunk_config 的同名值；
+        填了才逐文件覆盖（如某行单独设 title_level=2）。
+        """
+        raw = raw if isinstance(raw, dict) else {}
+        params: dict[str, Any] = {}
+        if strat == RC.CHUNK_TITLE and raw.get("title_level") is not None:
+            params["title_level"] = _clamp(raw.get("title_level"), 1, 3,
+                                           RC.CHUNK_CONFIG_DEFAULTS["title_level"])
+        elif strat == RC.CHUNK_DELIMITER and raw.get("separators"):
+            seps = cls._separators(raw.get("separators"))
+            if seps:
+                params["separators"] = seps
+        elif strat == RC.CHUNK_SEMANTIC and raw.get("semantic_threshold") is not None:
+            params["semantic_threshold"] = cls._threshold(raw.get("semantic_threshold"))
+        elif strat == RC.CHUNK_EXCEL and raw.get("keep_table_header") is not None:
+            params["keep_table_header"] = bool(raw.get("keep_table_header"))
+        elif strat == RC.CHUNK_REGEX:
+            pat = str(raw.get("regex_pattern") or "").strip()[:500]
+            if pat:
+                params["regex_pattern"] = pat
+        return params
+
+    def resolve_composite(self, name: str = "", ext: str = "") -> dict:
+        """组合分块逐文件择优：自上而下取第一条命中的规则（含子策略与其参数），全不中按扩展名建议兼底。
 
         filename 模式看关键字包含（不区分大小写），ext 模式看去点小写扩展名等命中。
         命中的子策略仍可能是与当前格式不匹配的独占策略（如给 txt 选 page），
@@ -212,10 +240,10 @@ class ChunkConfig:
         for rule in self.composite_rules:
             if rule["match"] == RC.COMPOSITE_MATCH_EXT:
                 if e and e in rule["value"]:
-                    return rule["strategy"]
+                    return rule
             elif rule["value"].lower() in n:
-                return rule["strategy"]
-        return suggest_strategy(e)
+                return rule
+        return {"strategy": suggest_strategy(e), "params": {}}
 
     def to_dict(self) -> dict[str, Any]:
         """回写知识库配置时的形态（与 CHUNK_CONFIG_DEFAULTS 同键，页面直接回填表单）。"""
@@ -226,8 +254,12 @@ class ChunkConfig:
                 "keep_table_header": self.keep_table_header,
                 "title_path": self.title_path,
                 "semantic_threshold": self.semantic_threshold,
-                "composite_rules": [dict(r, value=list(r["value"]) if isinstance(r["value"], list)
-                                         else r["value"]) for r in self.composite_rules],
+                "composite_rules": [{"match": r["match"],
+                                     "value": list(r["value"]) if isinstance(r["value"], list) else r["value"],
+                                     "strategy": r["strategy"],
+                                     "params": {k: (list(v) if isinstance(v, list) else v)
+                                                for k, v in (r.get("params") or {}).items()}}
+                                    for r in self.composite_rules],
                 "context_augment": dict(self.context_augment)}
 
 

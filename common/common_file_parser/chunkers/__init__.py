@@ -81,10 +81,14 @@ async def chunk_document(source: Union[ParsedDocument, Sequence[ParsedBlock]],
     # 组合分块：按本文件的名称/类型在规则表里挑中一条子策略，再把那一子策略当普通策略分派
     #   （只在 chunk_document 这一层择优，assemble/各策略代码不需感知组合）
     if cfg.strategy == RC.CHUNK_COMPOSITE:
-        picked = cfg.resolve_composite(doc_name, cfg.ext)
+        rule = cfg.resolve_composite(doc_name, cfg.ext)
+        picked = rule["strategy"]
         cfg.warnings.append(
             f"组合分块：本文件按「{RC.CHUNK_STRATEGY_LABELS.get(picked, picked)}」切分")
         cfg.strategy = picked
+        # 应用该行配的子策略参数（未配的沿用全局）：同一策略在不同文件用不同分隔符/层级
+        for key, value in (rule.get("params") or {}).items():
+            setattr(cfg, key, value)
         cfg._check_strategy()
     strategy = STRATEGIES.get(cfg.strategy, chunk_fixed)
     pieces = await strategy(units, cfg, embed_fn=embed_fn)     # type: ignore[arg-type]
