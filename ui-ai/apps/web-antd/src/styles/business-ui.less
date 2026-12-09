@@ -7,10 +7,41 @@
   --app-ui-radius-md: 10px;
   --app-ui-radius-lg: 14px;
   --app-ui-card-border: var(--border-color, rgb(15 23 42 / 9%));
+  /* 配置页信息分区的专用描边：比卡片默认边更深，让模块边界一眼可辨（亮/暗两套） */
+  --app-ui-section-border: rgb(15 23 42 / 18%);
+  --app-ui-section-shadow: 0 1px 2px rgb(15 23 42 / 5%);
   --app-ui-card-bg: var(--component-background, #fff);
   --app-ui-muted-bg: var(--hover-bg-color, #f7f9fc);
   --app-ui-shadow: 0 2px 10px rgb(15 23 42 / 4%);
   --app-ui-shadow-hover: 0 8px 24px rgb(15 23 42 / 8%);
+}
+
+html.dark {
+  /* 暗色下换成半透明白描边，深底上同样能看出模块边界 */
+  --app-ui-section-border: rgb(255 255 255 / 22%);
+  --app-ui-section-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+}
+
+/* 通用配置分区卡：各配置弹窗按模块分组时统一用它加边框边界（亮/暗自动跟随）。
+   全局非 scoped，任何组件挂 class="form-block" 即生效，标题位可选挂 .form-block__title。 */
+.form-block {
+  padding: 16px 18px 6px;
+  background: var(--app-ui-card-bg);
+  border: 1px solid var(--app-ui-section-border);
+  border-radius: var(--app-ui-radius-md);
+  box-shadow: var(--app-ui-section-shadow);
+
+  & + .form-block {
+    margin-top: 14px;
+  }
+
+  .form-block__title {
+    margin-bottom: 14px;
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 22px;
+    color: var(--text-color-1, #1f2329);
+  }
 }
 
 #app {
@@ -479,8 +510,9 @@
     min-width: 0;
     padding: 14px 16px 4px;
     background: var(--component-background, #fff);
-    border: 1px solid var(--app-ui-card-border);
+    border: 1px solid var(--app-ui-section-border);
     border-radius: 10px;
+    box-shadow: var(--app-ui-section-shadow);
 
     & + .orch-section {
       margin-top: 12px;

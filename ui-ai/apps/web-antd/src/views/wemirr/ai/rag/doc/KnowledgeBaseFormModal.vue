@@ -1538,8 +1538,9 @@ async function handleSubmit() {
 .form-section {
   padding: 18px 20px 6px;
   background: var(--component-background, #fff);
-  border: 1px solid var(--border-color, #e8ebf0);
+  border: 1px solid var(--app-ui-section-border, #c8ccd4);
   border-radius: 10px;
+  box-shadow: var(--app-ui-section-shadow, 0 1px 2px rgb(15 23 42 / 6%));
 }
 
 .form-section + .form-section {

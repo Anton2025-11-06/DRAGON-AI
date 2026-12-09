@@ -323,7 +323,8 @@ function handleDeleteNode() {
       data-testid="workflow-property-content"
     >
       <!-- 节点基本信息 -->
-      <div class="node-info-section">
+      <div class="node-info-section form-block">
+        <div class="form-block__title">基本信息</div>
         <div class="node-type-badge" :style="getNodeTypeBadgeStyle()">
           <component :is="getNodeIcon()" class="type-icon" />
           <span>{{ getNodeTypeLabel() }}</span>
@@ -362,10 +363,9 @@ function handleDeleteNode() {
         </a-form>
       </div>
 
-      <a-divider style="margin: 12px 0" />
-
       <!-- 动态节点配置表单 -->
-      <div class="node-config-section">
+      <div class="node-config-section form-block">
+        <div class="form-block__title">参数配置</div>
         <component
           :is="configFormComponent"
           v-if="configFormComponent"
@@ -424,6 +424,20 @@ function handleDeleteNode() {
   padding: 18px 20px 24px;
   overflow-y: auto;
   overflow-x: hidden;
+
+  /* 侧边面板窄屏，form-block 默认内边距会双层叠加吃掉输入区，这里给更紧的 padding/margin */
+  :deep(.form-block) {
+    padding: 12px 14px 4px;
+  }
+
+  :deep(.form-block + .form-block) {
+    margin-top: 12px;
+  }
+
+  :deep(.form-block__title) {
+    margin-bottom: 10px;
+    font-size: 13px;
+  }
 }
 
 .node-info-section {

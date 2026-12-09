@@ -274,6 +274,8 @@ function handleClose() {
   >
     <a-spin :spinning="loading">
       <a-form class="tool-form" layout="vertical">
+        <section class="form-block">
+        <div class="form-block__title">基本信息</div>
         <a-row :gutter="12">
           <a-col :span="10">
             <a-form-item label="工具名称" required>
@@ -320,9 +322,10 @@ function handleClose() {
           </div>
         </a-form-item>
 
-        <a-divider orientation="left" class="section-divider">
-          参数定义
-        </a-divider>
+        </section>
+
+        <section class="form-block">
+        <div class="form-block__title">参数定义</div>
 
         <div class="parameters-section">
           <div
@@ -382,9 +385,10 @@ function handleClose() {
           </a-button>
         </div>
 
-        <a-divider orientation="left" class="section-divider">
-          执行设置
-        </a-divider>
+        </section>
+
+        <section class="form-block">
+        <div class="form-block__title">执行设置</div>
 
         <a-row :gutter="12">
           <a-col :span="10">
@@ -408,6 +412,7 @@ function handleClose() {
             </a-form-item>
           </a-col>
         </a-row>
+        </section>
 
         <a-alert class="code-help" show-icon type="info">
           <template #message>工具说明</template>

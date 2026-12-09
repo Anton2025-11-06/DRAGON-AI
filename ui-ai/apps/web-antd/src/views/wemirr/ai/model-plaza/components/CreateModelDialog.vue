@@ -422,6 +422,8 @@ const onTryRun = async (payload: {
     <a-tabs v-model:active-key="activeTab">
       <!-- 基础信息：name / model_type / model_name / provider -->
       <a-tab-pane key="base-info" tab="基础信息">
+        <div class="form-block">
+        <div class="form-block__title">基础信息</div>
         <a-form layout="vertical" :model="base_form_data">
           <a-form-item label="模型名称" required>
             <a-input
@@ -454,10 +456,13 @@ const onTryRun = async (payload: {
             />
           </a-form-item>
         </a-form>
+        </div>
       </a-tab-pane>
 
       <!-- 凭据信息（真实地址 / 密钥 必填） -->
       <a-tab-pane key="credential" tab="凭据信息">
+        <div class="form-block">
+        <div class="form-block__title">凭据信息</div>
         <a-form layout="vertical" :model="credential">
           <a-form-item label="模型网关地址">
             <a-input
@@ -479,11 +484,14 @@ const onTryRun = async (payload: {
             />
           </a-form-item>
         </a-form>
+        </div>
       </a-tab-pane>
 
       <!-- 高级设置：流式/思考 + 参数键名 + 常用参数 + 限流 + 状态 -->
       <a-tab-pane key="advanced" tab="高级设置">
         <a-form layout="vertical" :model="advanced">
+          <div class="form-block">
+          <div class="form-block__title">能力开关</div>
           <a-row :gutter="16">
             <a-col :span="12">
               <a-form-item label="开启流式输出">
@@ -538,9 +546,11 @@ const onTryRun = async (payload: {
               </a-form-item>
             </a-col>
           </a-row>
+          </div>
 
-          <!-- 常用参数可编辑表 -->
-          <a-form-item label="常用参数">
+          <div class="form-block">
+          <div class="form-block__title">常用参数</div>
+          <a-form-item>
             <div class="param-edit">
               <div class="param-edit__head">
                 <span class="pc-name">参数名</span>
@@ -622,7 +632,10 @@ const onTryRun = async (payload: {
               </a-button>
             </div>
           </a-form-item>
+          </div>
 
+          <div class="form-block">
+          <div class="form-block__title">限流与状态</div>
           <!-- 限流 QPS：开关切换限制/不限制（不限制=灰，限制=蓝），复用启用状态开关样式 -->
           <a-form-item label="限流 QPS">
             <a-space>
@@ -648,6 +661,7 @@ const onTryRun = async (payload: {
               un-checked-children="停用"
             />
           </a-form-item>
+          </div>
         </a-form>
       </a-tab-pane>
     </a-tabs>
