@@ -306,23 +306,35 @@ AUTO_ENGINE_SCAN_TEXT_RATIO = 0.1   # 首页可抽字符数/图片数偏低 → 
 #   长度合并），唯一差别是 overlap，已并给 delimiter，故不再作为可选策略对外提供。
 # =====================================================================================
 CHUNK_FIXED = "fixed"              # 固定文本长度分块（长度 + 重叠）
-CHUNK_DELIMITER = "delimiter"      # 自定义分隔符分块（多分隔符优先级 + 重叠）
+CHUNK_DELIMITER = "delimiter"      # 分隔符分块（多分隔符优先级 + 重叠）
 CHUNK_TITLE = "title"              # 标题层级分块（一/二/三级，超长合并截断）
 CHUNK_PAGE = "page"                # 每页单独分块（PDF/PPT 专属）
 CHUNK_SEMANTIC = "semantic"        # 语义分块（句向量相似度聚类）
 CHUNK_EXCEL = "excel"              # Excel 专属：每块强制附带原始表头
 CHUNK_REGEX = "regex"              # 正则表达式分块（自定义章节/条款切割）
+CHUNK_COMPOSITE = "composite"      # 自定义组合分块：按文件名/类型命中不同单一策略，逐文件择优
+
+# 单一策略全集（组合分块的每一行只能从这里选一个，不允许嵌套组合）
+CHUNK_SINGLE_STRATEGIES = [CHUNK_FIXED, CHUNK_DELIMITER, CHUNK_TITLE, CHUNK_PAGE,
+                           CHUNK_SEMANTIC, CHUNK_EXCEL, CHUNK_REGEX]
+# 组合分块规则数上限（防配几百行把匹配拖慢、页面也铺不开）
+MAX_COMPOSITE_RULES = 20
+# 组合规则的匹配模式：文件名模糊包含 / 文件扩展名精确命中
+COMPOSITE_MATCH_FILENAME = "filename"
+COMPOSITE_MATCH_EXT = "ext"
+COMPOSITE_MATCH_MODES = [COMPOSITE_MATCH_FILENAME, COMPOSITE_MATCH_EXT]
 
 CHUNK_STRATEGIES_ALL = [CHUNK_FIXED, CHUNK_DELIMITER, CHUNK_TITLE, CHUNK_PAGE,
-                        CHUNK_SEMANTIC, CHUNK_EXCEL, CHUNK_REGEX]
+                        CHUNK_SEMANTIC, CHUNK_EXCEL, CHUNK_REGEX, CHUNK_COMPOSITE]
 CHUNK_STRATEGY_LABELS = {
     CHUNK_FIXED: "固定长度分块",
-    CHUNK_DELIMITER: "自定义分隔符分块",
+    CHUNK_DELIMITER: "分隔符分块",
     CHUNK_TITLE: "标题层级分块",
     CHUNK_PAGE: "按页分块",
     CHUNK_SEMANTIC: "语义分块",
     CHUNK_EXCEL: "Excel 表头分块",
     CHUNK_REGEX: "正则分块",
+    CHUNK_COMPOSITE: "自定义组合分块",
 }
 # 只对该扩展名有意义的策略（页面据此置灰，后端在归一时回落 fixed）
 CHUNK_STRATEGY_EXCLUSIVE_EXT = {
@@ -351,8 +363,11 @@ CHUNK_CONFIG_DEFAULTS = {
     "regex_pattern": "",                # regex 策略：用户自定义正则
     "title_level": 3,                   # title 策略：按 1~3 级标题切
     "keep_table_header": True,          # excel 策略：强制带表头
-    "title_path": True,                 # 面包屑前缀写入 embed_text（不污染展示正文）
+    "title_path": True,                 # 面包屑前缀：同时写进向量文本与展示正文（切片带章节出处更好定位）
     "semantic_threshold": 0.5,          # semantic 策略：相邻句相似度低于此值断开
+    # composite 策略：按优先级排列的组合规则（越靠前越优先），逐文件命中第一条匹配的其子策略
+    #   每项 {match: filename|ext, value: 关键字(str)|扩展名列表(list), strategy: 单一策略名}
+    "composite_rules": [],
     # 通用增强（SPEC §7.5 末）：图表/表格/图片的前后文补齐
     "context_augment": {"enabled": False, "before": 120, "after": 120},
 }

@@ -834,11 +834,15 @@ async def run_harness_turn(ctx: dict, turn_id: str, login_user: dict) -> None:
         if config_id and orch_mode in ("team", "goal", "sop"):
             from service.service_harness.services.orch_runtime import (
                 apply_model_override, merge_extra_mounts, runtime_config,
+                stamp_config_trusted,
             )
             from arq_tasks.tasks.harness_pipeline import run_pipeline_turn
             cfg = await runtime_config(orch_mode, config_id)
             if cfg is None:
                 raise ValueError("编排配置不存在或已删除")
+            # 先标出各角色自带挂载（免调用方权限过滤），再并页面本轮勾选的四类能力：
+            # 页面另勾的只进 mounts 不进 trusted，仍按调用方权限过滤
+            stamp_config_trusted(cfg, orch_mode)
             # 页面本轮额外勾选的四类能力：并给该模式里「真正执行的那几个角色」
             # （团队=队长、目标=执行者+检查者、SOP=第一个节点的执行者+检查者）
             merge_extra_mounts(cfg, orch_mode, snapshot.get("mounts"))
@@ -850,6 +854,8 @@ async def run_harness_turn(ctx: dict, turn_id: str, login_user: dict) -> None:
         else:
             run_kwargs = {}
             mounts = snapshot.get("mounts") or {}
+            # 编排配置自带的挂载：调用方过了准入即免检（深度探索无自带，空集）
+            trusted_mounts: dict = {}
             model_id = int(snapshot["modelId"] or 0)
             if config_id and orch_mode == "single":
                 from service.service_harness.services.orch_agent_service import (
@@ -862,6 +868,8 @@ async def run_harness_turn(ctx: dict, turn_id: str, login_user: dict) -> None:
                 own_mounts = cfg.get("mounts") or {}
                 # 页面本轮勾选的四类能力并给这个单智能体
                 mounts = merge_mounts(own_mounts, snapshot.get("mounts"))
+                # 智能体自带的挂载免调用方权限过滤，页面另勾的仍过滤
+                trusted_mounts = own_mounts
                 # 模型：页面手动选了就用它（覆盖），没选就用智能体自带的
                 model_id = model_id or int(own_mounts.get("modelId") or 0)
                 if not model_id:
@@ -876,7 +884,7 @@ async def run_harness_turn(ctx: dict, turn_id: str, login_user: dict) -> None:
             model, _model_name = await build_model(model_id)
             # 挂载组装（三桥 + 技能种入）在 workspace 之前：技能解压目录要作为
             # skill_paths 传给 workspace（种入沙箱在 initialize 期完成）
-            mounted = await load_mounted(login_user, mounts)
+            mounted = await load_mounted(login_user, mounts, trusted=trusted_mounts)
             workspace = await attach_workspace(login_user, snapshot["sessionId"],
                                                skill_paths=mounted.skill_paths)
             result = await _stream_reply(turn_id, login_user, snapshot, model,

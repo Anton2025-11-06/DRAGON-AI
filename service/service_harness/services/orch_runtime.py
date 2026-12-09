@@ -165,3 +165,33 @@ def _exec_roles(cfg: dict, mode: str) -> list[dict]:
 def _role_dicts(items: list) -> list[dict]:
     """只留真正存在的角色快照：SOP 节点可以没有检查者。"""
     return [item for item in items if isinstance(item, dict)]
+
+
+def stamp_config_trusted(cfg: dict, mode: str) -> None:
+    """给流水线里每个角色标出「自带挂载」（原地改 cfg，须在 merge_extra_mounts 之前调）。
+
+    trusted 只记编排配置自带的四类能力 id——调用方过了编排准入（ensure_runnable
+    已卡 use/edit）即视为可用，worker 侧 load_mounted 不再按调用方权限过滤这些 id，
+    知识库还登记为检索层 acl_exempt。页面本轮另勾的能力走 merge_extra_mounts，
+    只并进 role["mounts"]、不进 role["trusted"]，仍按调用方权限过滤（防伪造越权）。
+    """
+    for role in _all_roles(cfg, mode):
+        mounts = role.get("mounts") or {}
+        role["trusted"] = {key: list(mounts.get(key) or []) for key in MOUNT_KEYS}
+
+
+def _all_roles(cfg: dict, mode: str) -> list[dict]:
+    """流水线里全部会执行的角色对象（各自带 mounts）——不止接页面增量的那几个。"""
+    if mode == "single":
+        return [cfg]
+    if mode == "team":
+        return _role_dicts([cfg.get("leader"), *(cfg.get("members") or [])])
+    if mode == "goal":
+        return _role_dicts([cfg.get("executor"), cfg.get("verifier")])
+    if mode == "sop":
+        roles: list = []
+        for step in cfg.get("steps") or []:
+            if isinstance(step, dict):
+                roles.extend([step.get("executor"), step.get("verifier")])
+        return _role_dicts(roles)
+    raise ValueError(f"编排模式 {mode} 尚未接入运行时")

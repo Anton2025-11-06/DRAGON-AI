@@ -119,16 +119,28 @@ export const CHUNK_STRATEGIES_ALL = [
   'semantic',
   'excel',
   'regex',
+  'composite',
 ] as const;
 export const CHUNK_STRATEGY_LABELS: Record<string, string> = {
   fixed: '固定长度分块',
-  delimiter: '自定义分隔符分块',
+  delimiter: '分隔符分块',
   title: '标题层级分块',
   page: '按页分块',
   semantic: '语义分块',
   excel: 'Excel 表头分块',
   regex: '正则分块',
+  composite: '自定义组合分块',
 };
+/** 组合分块的每一行只能从单一策略里选一个（与后端 CHUNK_SINGLE_STRATEGIES 同清单） */
+export const CHUNK_SINGLE_STRATEGIES = [
+  'fixed',
+  'delimiter',
+  'title',
+  'page',
+  'semantic',
+  'excel',
+  'regex',
+] as const;
 /** 已下线的旧策略名 → 合并后的策略名（只为存量库回显，不提供选择入口） */
 export const CHUNK_STRATEGY_LEGACY: Record<string, string> = {
   recursive: 'delimiter',
@@ -761,6 +773,11 @@ export interface RetrieveHit {
   mediaUrls?: string[];
   mediaDuration: number;
   blockId?: string;
+  /**
+   * 切片级扩展元数据（解析期落在索引 source 里的字段：文件后缀、文件大小、
+   * 媒体类型、页码区间、图片描述、分块器自定义 meta 等），用于引用与溯源。
+   */
+  metadata?: Record<string, any>;
   /** CHUNK=关键词+向量这一路，GRAPH=图谱增强叠进来的 */
   recall?: string;
   /** 图谱那一路把它带出来的实体名 */

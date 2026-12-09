@@ -299,15 +299,16 @@ def assemble(units: Sequence[Unit], pieces: Sequence[Piece], cfg: ChunkConfig,
     # 3. 逐块落切片
     out: list[Chunk] = []
     for piece in merged:
-        content = piece.text(units).strip()
-        if not content:
+        body = piece.text(units).strip()
+        if not body:
             continue
         span = piece.covered(units)
         path = span[0][1].path if span else ""
         before, after = _augment_context(units, piece, cfg)
+        # 面包屑前缀同时进展示正文与向量文本（需求：切片原文也要带章节出处）；
+        # 向量文本在此基础上再拼上下文补齐（展示正文不拼，保持正文只多了章节前缀）
+        content = f"{path}\n{body}" if (cfg.title_path and path) else body
         embed = content
-        if cfg.title_path and path:
-            embed = f"{path}\n{content}"
         if before or after:
             embed = "\n".join(x for x in (embed,
                                           f"[上文] {before}" if before else "",

@@ -51,6 +51,8 @@ def _participant(*, id_: str, agent_id_key: str, session_key: str, agent_name: s
         "state_group": state_group, "agent_name": agent_name,
         "system_prompt": snapshot.get("system_prompt"),
         "mounts": snapshot.get("mounts") or {},
+        # 角色自带挂载（编排创建人配）：worker 侧免调用方权限过滤
+        "trusted": snapshot.get("trusted") or {},
         "description": description or snapshot.get("description") or "",
         "subject": subject, "max_attempts": max_attempts,
     }

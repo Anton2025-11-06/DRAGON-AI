@@ -446,6 +446,10 @@ class RetrieveHit(CamelModel):
                                          "一条切片可以覆盖多张图，只给第一张其余就放不出来")
     media_duration: int = 0
     block_id: Optional[str] = None
+    metadata: dict = Field(
+        default_factory=dict,
+        description="切片级扩展元数据（解析期落在索引 source 里的字段：文件后缀、文件大小、"
+                    "媒体类型、页码区间、图片描述、分块器自定义 meta 等），供下游引用与溯源")
     recall: str = Field("CHUNK", description="这一条从哪一路来：CHUNK=关键词+向量，"
                                            "GRAPH=图谱增强叠加")
     graph_entity: Optional[str] = Field(None, description="图谱那一路把它带出来的实体名")

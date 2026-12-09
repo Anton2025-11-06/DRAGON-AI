@@ -365,8 +365,8 @@ class KnowledgeRetrievalNodeExecutor(BaseNodeExecutor):
     _SCORE_FIELDS = ("score", "vectorScore", "keywordScore")
     _META_FIELDS = ("kbId", "kbName", "docId", "docName", "chunkId", "chunkIndex",
                     "chunkType", "titlePath", "pageNum", "sheetName", "mediaUrl",
-                    "mediaUrls", "mediaDuration", "blockId", "recall", "graphEntity",
-                    "graphSummary", "graphTriples")
+                    "mediaUrls", "mediaDuration", "blockId", "metadata", "recall",
+                    "graphEntity", "graphSummary", "graphTriples")
 
     async def execute(self, ctx: ExecutionContext) -> NodeResult:
         from common.common_permission.login_payload import load_login_user

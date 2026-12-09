@@ -47,11 +47,11 @@ __all__ = ["STRATEGIES", "STRATEGIES_ALL", "ChunkConfig", "chunk_document",
            "suggest_strategy", "Piece", "Unit", "assemble", "build_units"]
 
 
-def _blocks_of(source: Union[ParsedDocument, Sequence[ParsedBlock]]) -> tuple[list[ParsedBlock], str]:
-    """入口兼容两种输入：整篇 ParsedDocument（带 ext）或裸的解析块列表（单测/重分块用）。"""
+def _blocks_of(source: Union[ParsedDocument, Sequence[ParsedBlock]]) -> tuple[list[ParsedBlock], str, str]:
+    """入口兼容两种输入：整篇 ParsedDocument（带 ext/name）或裸的解析块列表（单测/重分块用）。"""
     if isinstance(source, ParsedDocument):
-        return list(source.blocks or []), (source.ext or "")
-    return list(source or []), ""
+        return list(source.blocks or []), (source.ext or ""), (source.name or "")
+    return list(source or []), "", ""
 
 
 async def chunk_document(source: Union[ParsedDocument, Sequence[ParsedBlock]],
@@ -67,7 +67,7 @@ async def chunk_document(source: Union[ParsedDocument, Sequence[ParsedBlock]],
     :param embed_fn: 语义分块需要的向量入口，``async (texts) -> vectors``
     :param warnings: 传入一个列表即可收集归一/降级说明（写进文档行的解析告警）
     """
-    blocks, doc_ext = _blocks_of(source)
+    blocks, doc_ext, doc_name = _blocks_of(source)
     cfg = config if isinstance(config, ChunkConfig) else ChunkConfig.from_dict(
         config, ext=ext or doc_ext)
     if not cfg.ext:
@@ -78,6 +78,14 @@ async def chunk_document(source: Union[ParsedDocument, Sequence[ParsedBlock]],
         if warnings is not None:
             warnings.append("解析结果里没有可分块的正文")
         return []
+    # 组合分块：按本文件的名称/类型在规则表里挑中一条子策略，再把那一子策略当普通策略分派
+    #   （只在 chunk_document 这一层择优，assemble/各策略代码不需感知组合）
+    if cfg.strategy == RC.CHUNK_COMPOSITE:
+        picked = cfg.resolve_composite(doc_name, cfg.ext)
+        cfg.warnings.append(
+            f"组合分块：本文件按「{RC.CHUNK_STRATEGY_LABELS.get(picked, picked)}」切分")
+        cfg.strategy = picked
+        cfg._check_strategy()
     strategy = STRATEGIES.get(cfg.strategy, chunk_fixed)
     pieces = await strategy(units, cfg, embed_fn=embed_fn)     # type: ignore[arg-type]
     chunks = assemble(units, pieces, cfg, warnings=warnings)

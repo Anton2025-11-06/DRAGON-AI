@@ -196,8 +196,8 @@ class Chunk:
     """一个待向量化的切片（业务侧写 MySQL/ES 的行就来自它）。"""
 
     index: int = 0                       # chunk_index（同一文档内连续、从 0 开始）
-    content: str = ""                    # 展示正文（不含面包屑前缀）
-    embed_text: str = ""                 # 送向量模型的文本（含 title_path 前缀）
+    content: str = ""                    # 展示正文（开了 title_path 时带面包屑前缀）
+    embed_text: str = ""                 # 送向量模型的文本（面包屑前缀 + 上下文补齐）
     chunk_type: str = RC.CHUNK_TYPE_TEXT
     title_path: str = ""                 # 面包屑：一级 > 二级 > 三级
     page: int = 0

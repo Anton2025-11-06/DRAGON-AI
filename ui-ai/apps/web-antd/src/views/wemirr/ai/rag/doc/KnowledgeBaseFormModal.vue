@@ -20,7 +20,13 @@ import type { KbSaveReq, KbType, KgEntityTypeItem, RuntimeConfig } from './api';
  */
 import { computed, reactive, ref, watch } from 'vue';
 
-import { QuestionCircleOutlined } from '@ant-design/icons-vue';
+import {
+  DeleteOutlined,
+  HolderOutlined,
+  PlusOutlined,
+  QuestionCircleOutlined,
+} from '@ant-design/icons-vue';
+import draggable from 'vuedraggable';
 import {
   Button,
   Col,
@@ -45,6 +51,7 @@ import {
 } from 'ant-design-vue';
 
 import {
+  CHUNK_SINGLE_STRATEGIES,
   CHUNK_STRATEGIES_ALL,
   CHUNK_STRATEGY_LABELS,
   CHUNK_STRATEGY_LEGACY,
@@ -260,6 +267,11 @@ const STRATEGY_META: Record<string, { desc: string; scene: string }> = {
     desc: '按 1~3 级标题切，一块基本就是一节，配合「标题面包屑前缀」效果最好。',
     scene: '制度、教材、技术文档等有清晰标题层级的内容。',
   },
+  composite: {
+    desc: '按文件名/文件类型配多条规则（越靠前优先级越高），每个文件命中哪条就用对应策略切。',
+    scene:
+      '一个库里混着不同格式、需要分而治之：PDF 按页、Word 按标题、Excel 带表头，一条策略盖不住整库。',
+  },
 };
 const strategyMeta = computed(
   () => STRATEGY_META[chunkStrategy.value] ?? { desc: '', scene: '' },
@@ -289,7 +301,7 @@ const PARSE_TIPS: Record<string, string> = {
   table_as_text:
     '表格渲染成 Markdown 文本块（保留 | 与表头分隔行）。关掉不会丢数据：退化成「列名: 值」逐行文本，但行与列的对齐关系没了，模型和人都难还原表格。除非下游明确吃不进 Markdown，建议保持开启。',
   title_path:
-    '把「一级标题 › 二级标题」这段面包屑拼到送去向量化的文本前面（只改向量文本，不动页面上展示的正文）。有用：切片只有几百字，脱离章节就不知道它在哪一节，「报销标准是多少」这类问题就召不回藏在「第三章 财务制度」下面的那一块。建议保持开启。',
+    '把「一级标题 › 二级标题」这段面包屑同时拼到送去向量化的文本与切片的展示正文前面。有用：切片只有几百字，脱离章节就不知道它在哪一节，「报销标准是多少」这类问题就召不回藏在「第三章 财务制度」下面的那一块，正文带上章节出处也更好人工定位。建议保持开启。',
   video_understand:
     '文档内嵌的视频：关掉只把视频地址回填到正文原位，开了再调一次视频理解模型给画面提一段描述。内嵌视频只有 native 引擎能取出字节，走 minerU 时没有可增强的对象。',
 };
@@ -312,6 +324,61 @@ function syncSeparators() {
 }
 function onSeparatorsChange(v: any) {
   ensureChunk().separators = v as string[];
+}
+
+/**
+ * 自定义组合分块：行内编辑多条规则，越靠前优先级越高，可拖拽排序。
+ * uid 只作前端拖拽的稳定 key，写回 chunkConfig.composite_rules 时剥掉，不进库。
+ */
+const COMPOSITE_MATCH_OPTIONS = [
+  { label: '文件名模糊匹配', value: 'filename' },
+  { label: '文件类型精确匹配', value: 'ext' },
+];
+const compositeRuleRows = ref<Array<Record<string, any>>>([]);
+let compositeUid = 0;
+const singleStrategyOptions = CHUNK_SINGLE_STRATEGIES.map((s) => ({
+  label: CHUNK_STRATEGY_LABELS[s] || s,
+  value: s,
+}));
+// 文件类型候选直接取后端下发的 doc 型可上传后缀，前端不另抄一份（改支持面不会漂移）
+const extOptions = computed(() =>
+  (runtime.value?.allowedExts?.doc || []).map((e: string) => ({
+    label: e,
+    value: e,
+  })),
+);
+function addCompositeRule() {
+  compositeRuleRows.value.push({
+    uid: ++compositeUid,
+    match: 'filename',
+    value: '',
+    strategy: 'delimiter',
+  });
+}
+function removeCompositeRule(idx: number) {
+  compositeRuleRows.value.splice(idx, 1);
+}
+function onCompositeMatchChange(rule: Record<string, any>) {
+  rule.value = rule.match === 'ext' ? [] : '';
+}
+// 行编辑实时写回 chunkConfig.composite_rules（剥掉 uid），提交即带这份规则
+watch(
+  compositeRuleRows,
+  (rows) => {
+    ensureChunk().composite_rules = rows.map(({ uid: _uid, ...rest }) => rest);
+  },
+  { deep: true },
+);
+// 回显：库里存的 composite_rules → 前端带 uid 的行
+function loadCompositeRules(stored: any) {
+  compositeRuleRows.value = (Array.isArray(stored) ? stored : []).map(
+    (r: any) => ({
+      uid: ++compositeUid,
+      match: r?.match === 'ext' ? 'ext' : 'filename',
+      value: r?.match === 'ext' ? [...(r?.value || [])] : r?.value || '',
+      strategy: r?.strategy || 'delimiter',
+    }),
+  );
 }
 
 /**
@@ -369,6 +436,7 @@ async function loadModelOptions(type: KbType) {
 function withChunkFallbacks() {
   const c = ensureChunk();
   if (!c.separators) c.separators = [];
+  if (!Array.isArray(c.composite_rules)) c.composite_rules = [];
   if (!c.context_augment) {
     c.context_augment = { enabled: false, before: 120, after: 120 };
   }
@@ -383,6 +451,7 @@ function applyDefaults() {
   blankMediaModels();
   withChunkFallbacks();
   syncSeparators();
+  compositeRuleRows.value = [];
 }
 
 async function initOnce() {
@@ -427,6 +496,7 @@ watch(
       }
       blankMediaModels();
       withChunkFallbacks();
+      loadCompositeRules(form.chunkConfig?.composite_rules);
       lockedDim.value = detail.embeddingDim || 0;
       await loadModelOptions(detail.kbType);
       syncSeparators();
@@ -608,6 +678,21 @@ async function handleSubmit() {
         : '开启多模态描述增强需要选择视频理解模型或音频转文字模型（按库里的媒体至少选一个）',
     );
     return;
+  }
+
+  // 组合分块至少要一条有效规则，否则整库没有可命中的策略（后端会退回建议策略，形同没配）
+  if (isDoc.value && chunkStrategy.value === 'composite') {
+    const hasValidRule = compositeRuleRows.value.some((r) => {
+      if (!r.strategy) return false;
+      return r.match === 'ext'
+        ? Array.isArray(r.value) && r.value.length > 0
+        : String(r.value || '').trim() !== '';
+    });
+    if (!hasValidRule) {
+      activeTab.value = 'parse';
+      message.warning('自定义组合分块至少需要一条有效规则（匹配内容不能为空）');
+      return;
+    }
   }
 
   sanitizeForType();
@@ -856,8 +941,17 @@ async function handleSubmit() {
         <!-- ==================== 解析配置 ==================== -->
         <TabPane key="parse" tab="解析配置">
           <div class="tab-scroll">
-            <!-- 第一行：解析引擎、单分块最大长度、重叠长度、图片表格上下文填充 -->
-            <Row v-if="isDoc" :gutter="16">
+            <!-- 模块一：分块与解析参数（引擎、长度、分块策略及其动态项、组合分块规则） -->
+            <section v-if="isDoc" class="form-section">
+              <div class="section-heading">
+                <div>
+                  <div class="section-title">分块与解析参数</div>
+                  <div class="section-description">
+                    解析引擎、单块长度与分块策略；组合分块可按文件名 / 类型分派不同策略
+                  </div>
+                </div>
+              </div>
+            <Row :gutter="16">
               <Col :span="5">
                 <FormItem label="解析引擎">
                   <Select
@@ -927,8 +1021,7 @@ async function handleSubmit() {
               </Col>
             </Row>
 
-            <!-- 第二行：分块策略 + 策略的动态展示 -->
-            <template v-if="isDoc">
+            <!-- 分块策略 + 策略的动态展示 -->
               <Row :gutter="16">
                 <Col :span="6">
                   <FormItem label="分块策略">
@@ -991,8 +1084,84 @@ async function handleSubmit() {
                 <span class="meta-scene">适合：{{ strategyMeta.scene }}</span>
               </div>
 
-              <!-- 第三行：预处理开关，每一个都带 ? 说明 -->
-              <div class="group-title">预处理</div>
+              <!-- 组合分块规则编辑器：选了「自定义组合分块」才出现，越靠前优先级越高 -->
+              <div v-if="chunkStrategy === 'composite'" class="composite-editor">
+                <div class="composite-head">
+                  <span class="composite-col-drag"></span>
+                  <span class="composite-col-mode">匹配模式</span>
+                  <span class="composite-col-val">匹配内容</span>
+                  <span class="composite-col-str">分块策略</span>
+                  <span class="composite-col-op"></span>
+                </div>
+                <draggable
+                  v-model="compositeRuleRows"
+                  item-key="uid"
+                  handle=".composite-drag"
+                >
+                  <template #item="{ element: rule, index }">
+                    <div class="composite-row">
+                      <HolderOutlined
+                        class="composite-drag composite-col-drag"
+                      />
+                      <span class="composite-priority">{{ index + 1 }}</span>
+                      <Select
+                        v-model:value="rule.match"
+                        :options="COMPOSITE_MATCH_OPTIONS"
+                        class="composite-col-mode"
+                        @change="onCompositeMatchChange(rule)"
+                      />
+                      <Input
+                        v-if="rule.match === 'filename'"
+                        v-model:value="rule.value"
+                        placeholder="文件名包含的关键字"
+                        class="composite-col-val"
+                      />
+                      <Select
+                        v-else
+                        v-model:value="rule.value"
+                        mode="tags"
+                        :options="extOptions"
+                        placeholder="选择或直接输入扩展名，可多选"
+                        class="composite-col-val"
+                      />
+                      <Select
+                        v-model:value="rule.strategy"
+                        :options="singleStrategyOptions"
+                        class="composite-col-str"
+                      />
+                      <Button
+                        type="text"
+                        danger
+                        size="small"
+                        class="composite-col-op"
+                        @click="removeCompositeRule(index)"
+                      >
+                        <DeleteOutlined />
+                      </Button>
+                    </div>
+                  </template>
+                </draggable>
+                <div class="composite-footer">
+                  <Button size="small" type="dashed" @click="addCompositeRule">
+                    <PlusOutlined /> 添加规则
+                  </Button>
+                  <span class="hint">
+                    越靠上的规则优先级越高；未命中任何规则的文件按该类型建议策略切分。
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            <!-- 模块二：预处理开关，每一个都带 ? 说明 -->
+            <section v-if="isDoc" class="form-section">
+              <div class="section-heading">
+                <div>
+                  <div class="section-title">预处理</div>
+                  <div class="section-description">
+                    切分前清洗正文：去目录、去页眉页脚、表格转写、面包屑前缀
+                  </div>
+                </div>
+              </div>
               <Row :gutter="12">
                 <Col :span="5">
                   <FormItem>
@@ -1052,11 +1221,19 @@ async function handleSubmit() {
                   </FormItem>
                 </Col>
               </Row>
-            </template>
+            </section>
 
-            <!-- 第四行：模型位（图片理解与 OCR 二选一、音频转文字、视频理解） -->
-            <div class="group-title">解析模型</div>
-            <Row :gutter="16">
+            <!-- 模块三：模型位（图片理解与 OCR 二选一、音频转文字、视频理解） -->
+            <section class="form-section">
+              <div class="section-heading">
+                <div>
+                  <div class="section-title">解析模型</div>
+                  <div class="section-description">
+                    图片 / OCR / 音频 / 视频的理解与转写模型，决定媒体内容能否被检索
+                  </div>
+                </div>
+              </div>
+              <Row :gutter="16">
               <Col v-if="isDoc || isImage" :span="6">
                 <FormItem :required="isImage">
                   <template #label>
@@ -1166,9 +1343,19 @@ async function handleSubmit() {
               就是上传即解析失败（而不是退化成只能按文件名搜）。
             </div>
 
-            <!-- 第五行：增强开关（按第四行配了什么模型条件显示；打开不给提示词输入框） -->
-            <div class="group-title">解析增强</div>
-            <Row :gutter="16">
+            </section>
+
+            <!-- 模块四：增强开关（按上一节配了什么模型条件显示；打开不给提示词输入框） -->
+            <section class="form-section">
+              <div class="section-heading">
+                <div>
+                  <div class="section-title">解析增强</div>
+                  <div class="section-description">
+                    在配了模型的前提下，为文档内嵌 / 上传的媒体补描述，让它按内容也能命中
+                  </div>
+                </div>
+              </div>
+              <Row :gutter="16">
               <Col v-if="isDoc && hasImageDesc" :span="6">
                 <FormItem>
                   <template #label>
@@ -1230,9 +1417,18 @@ async function handleSubmit() {
               {{ mediaExtText('video') || '—' }}。
             </div>
 
-            <!-- 引擎能力边界收敛成一段可扫描的摘要，详细格式保留在同一组内 -->
-            <template v-if="isDoc">
-              <div class="group-title">格式与能力边界</div>
+            </section>
+
+            <!-- 模块五：引擎能力边界收敛成一段可扫描的摘要，详细格式保留在同一节内 -->
+            <section v-if="isDoc" class="form-section">
+              <div class="section-heading">
+                <div>
+                  <div class="section-title">格式与能力边界</div>
+                  <div class="section-description">
+                    各解析引擎实际可读的文档格式，以及内嵌媒体的支持范围
+                  </div>
+                </div>
+              </div>
               <div class="format-coverage">
                 <span v-for="one in engineCoverage" :key="one.engine">
                   <b>{{ one.label }}</b>
@@ -1243,7 +1439,7 @@ async function handleSubmit() {
                 内嵌音频 / 视频仅 native 支持提取；旧版 .doc / .ppt 请先转换为
                 .docx / .pptx。auto 会按文档复杂度自动选择引擎。
               </div>
-            </template>
+            </section>
           </div>
         </TabPane>
       </Tabs>
@@ -1467,6 +1663,76 @@ async function handleSubmit() {
 
 .capability-hint {
   margin-bottom: 4px;
+}
+
+.composite-editor {
+  padding: 12px;
+  margin: 4px 0 12px;
+  background: var(--component-background-light, #fafbfc);
+  border: 1px solid var(--border-color, #edf0f2);
+  border-radius: 8px;
+}
+
+.composite-head,
+.composite-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.composite-head {
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--text-color-secondary, #8c8c8c);
+}
+
+.composite-row {
+  margin-bottom: 8px;
+}
+
+.composite-col-drag {
+  flex: 0 0 18px;
+  width: 18px;
+}
+
+.composite-col-mode {
+  flex: 0 0 150px;
+}
+
+.composite-col-val {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.composite-col-str {
+  flex: 0 0 150px;
+}
+
+.composite-col-op {
+  flex: 0 0 32px;
+}
+
+.composite-drag {
+  color: var(--text-color-secondary, #b0b4bb);
+  cursor: grab;
+}
+
+.composite-priority {
+  flex: 0 0 18px;
+  width: 18px;
+  font-size: 12px;
+  text-align: center;
+  color: var(--text-color-secondary, #8c8c8c);
+}
+
+.composite-footer {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.composite-footer .hint {
+  margin-top: 0;
 }
 
 @media (max-width: 760px) {

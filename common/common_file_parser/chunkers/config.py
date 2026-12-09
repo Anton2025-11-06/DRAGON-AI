@@ -44,6 +44,7 @@ class ChunkConfig:
     semantic_threshold: float = 0.5
     context_augment: dict = field(default_factory=lambda: {
         "enabled": False, "before": 120, "after": 120})
+    composite_rules: list[dict] = field(default_factory=list)  # 组合分块规则（按优先级）
     ext: str = ""                                    # 归一时的文件格式（决定独占策略可用性）
     warnings: list[str] = field(default_factory=list)
 
@@ -70,6 +71,7 @@ class ChunkConfig:
         cfg.separators = cls._separators(data.get("separators"))
         cfg.semantic_threshold = cls._threshold(data.get("semantic_threshold"))
         cfg.context_augment = cls._augment(data.get("context_augment"))
+        cfg.composite_rules = cls._composite_rules(data.get("composite_rules"))
         cfg._check_strategy()
         return cfg
 
@@ -163,6 +165,58 @@ class ChunkConfig:
         aug = self.context_augment or {}
         return (int(aug.get("before") or 0), int(aug.get("after") or 0))
 
+    @staticmethod
+    def _composite_rules(value: Any) -> list[dict]:
+        """组合分块规则归一：只留匹配模式合法、子策略是单一策略的行（越靠前后越优先）。"""
+        if not isinstance(value, (list, tuple)):
+            return []
+        out: list[dict] = []
+        for raw in value:
+            if not isinstance(raw, dict):
+                continue
+            mode = str(raw.get("match") or "").strip().lower()
+            strat = str(raw.get("strategy") or "").strip().lower()
+            if mode not in RC.COMPOSITE_MATCH_MODES:
+                continue
+            # 子策略必须是单一策略（不能选 composite 自己，也不认识则丢行）
+            if strat not in RC.CHUNK_SINGLE_STRATEGIES:
+                continue
+            if mode == RC.COMPOSITE_MATCH_EXT:
+                raw_vals = raw.get("value")
+                items = raw_vals if isinstance(raw_vals, (list, tuple)) else [
+                    s for s in str(raw_vals or "").replace(",", "\n").split("\n")]
+                exts: list[str] = []
+                for e in items:
+                    e = str(e).strip().lower().lstrip(".")
+                    if e and e not in exts:
+                        exts.append(e)
+                if exts:
+                    out.append({"match": RC.COMPOSITE_MATCH_EXT, "value": exts,
+                                "strategy": strat})
+            else:
+                kw = str(raw.get("value") or "").strip()
+                if kw:
+                    out.append({"match": RC.COMPOSITE_MATCH_FILENAME, "value": kw,
+                                "strategy": strat})
+        return out[:RC.MAX_COMPOSITE_RULES]
+
+    def resolve_composite(self, name: str = "", ext: str = "") -> str:
+        """组合分块逐文件择优：自上而下取第一条命中的规则子策略，全不中按扩展名建议兼底。
+
+        filename 模式看关键字包含（不区分大小写），ext 模式看去点小写扩展名等命中。
+        命中的子策略仍可能是与当前格式不匹配的独占策略（如给 txt 选 page），
+        由调用方再走一次 _check_strategy 降级。
+        """
+        e = (ext or self.ext or "").lower().lstrip(".")
+        n = (name or "").lower()
+        for rule in self.composite_rules:
+            if rule["match"] == RC.COMPOSITE_MATCH_EXT:
+                if e and e in rule["value"]:
+                    return rule["strategy"]
+            elif rule["value"].lower() in n:
+                return rule["strategy"]
+        return suggest_strategy(e)
+
     def to_dict(self) -> dict[str, Any]:
         """回写知识库配置时的形态（与 CHUNK_CONFIG_DEFAULTS 同键，页面直接回填表单）。"""
         return {"strategy": self.strategy, "chunk_size": self.chunk_size,
@@ -172,6 +226,8 @@ class ChunkConfig:
                 "keep_table_header": self.keep_table_header,
                 "title_path": self.title_path,
                 "semantic_threshold": self.semantic_threshold,
+                "composite_rules": [dict(r, value=list(r["value"]) if isinstance(r["value"], list)
+                                         else r["value"]) for r in self.composite_rules],
                 "context_augment": dict(self.context_augment)}
 
 

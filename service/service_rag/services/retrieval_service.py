@@ -273,7 +273,8 @@ class _SearchRunner:
                  with_graph: bool = True, metadata_filters: Optional[Sequence[dict]] = None,
                  total_limit: int = 0, rerank_model_id: int = 0, chat_model_id: int = 0,
                  graph_depth: Any = None, graph_scale: Any = None,
-                 graph_source_chunks: bool = False, graph_per_kb: bool = False):
+                 graph_source_chunks: bool = False, graph_per_kb: bool = False,
+                 authorized_kb_ids: Optional[Sequence[int]] = None):
         self.login_user = login_user or {}
         self.query = str(query or "").strip()
         self.image_url = str(image_url or "").strip()
@@ -298,6 +299,9 @@ class _SearchRunner:
         self.graph_per_kb = bool(graph_per_kb)
         self.total_limit = int(total_limit or 0)
         self.requested_ids = [int(i) for i in (kb_ids or []) if i]
+        # 编排配置自带、但调用方可能没有 use 权的库：由创建人在编排里显式挂载，
+        # 运行期不再拿调用方的可见集合卡它（仅对本次 requested 里出现的生效，不外溢）
+        self.authorized_kb_ids = {int(i) for i in (authorized_kb_ids or []) if i}
 
         # 过程说明：与 hits 同等重要，用户看到"结果比预期少"时唯一能读到的解释
         self.warnings: list[str] = []
@@ -378,8 +382,15 @@ class _SearchRunner:
         async with mysql_client.get_session() as session:
             visible = await KnowledgeBaseService.visible_ids(
                 self.login_user, session=session, action=ACTION_USE)
-            allowed = set(visible)
-            ids = [i for i in visible if not self.requested_ids or i in set(self.requested_ids)]
+            allowed = {int(v) for v in visible}
+            # 编排配置自带的库（authorized）放行，但只放行本次请求要用的那几个：
+            # 别让一句 authorized 把越权面扩到全库
+            bypass = self.authorized_kb_ids & set(self.requested_ids)
+            allowed |= bypass
+            if self.requested_ids:
+                ids = [i for i in self.requested_ids if i in allowed]
+            else:
+                ids = [int(v) for v in visible]
             skipped = [i for i in self.requested_ids if i not in allowed]
             if skipped:
                 self.warnings.append(f"这些知识库不存在或你没有使用权限，已跳过：{skipped}")
@@ -981,7 +992,8 @@ class RagRetrievalService:
                             with_graph: bool = False, chat_model_id: int = 0,
                             graph_depth: Any = None, graph_scale: Any = None,
                             graph_source_chunks: bool = False,
-                            graph_per_kb: bool = False) -> tuple[list[dict], list[str]]:
+                            graph_per_kb: bool = False,
+                            authorized_kb_ids: Optional[Sequence[int]] = None) -> tuple[list[dict], list[str]]:
         """平铺召回结果 + 过程说明（工作流知识检索节点与深度探索 kb_search 用这一颗）。
 
         与 ``search`` 的区别只在形态：节点要的是 ``[{content, score, ...}]``，
@@ -1005,7 +1017,8 @@ class RagRetrievalService:
             metadata_filters=metadata_filters, total_limit=top_k or 0,
             with_graph=with_graph, chat_model_id=chat_model_id or 0,
             graph_depth=graph_depth, graph_scale=graph_scale,
-            graph_source_chunks=graph_source_chunks, graph_per_kb=graph_per_kb)
+            graph_source_chunks=graph_source_chunks, graph_per_kb=graph_per_kb,
+            authorized_kb_ids=authorized_kb_ids)
         rows = await runner.execute()
         return ([RagRetrievalService._hit(row).dump() for row in rows],
                 list(runner.warnings))
@@ -1019,7 +1032,8 @@ class RagRetrievalService:
     # ---------- 序列化 ----------
     @staticmethod
     def _hit(row: dict) -> RetrieveHit:
-        """内部行 → 前端契约（未列出的键（es_id/extra/media_ref）都是过程字段，不外泄）。"""
+        """内部行 → 前端契约（未列出的键（es_id/media_ref）都是过程字段，不外泄；
+        extra 落到对外的 metadata，下游要文件名/页码区间/图片描述等都有依据）。"""
         return RetrieveHit(
             kb_id=int(row.get("kb_id") or 0), kb_name=row.get("kb_name"),
             doc_id=int(row.get("doc_id") or 0), doc_name=row.get("doc_name"),
@@ -1035,6 +1049,7 @@ class RagRetrievalService:
             media_urls=row.get("media_urls") or ([row["media_url"]] if row.get("media_url") else []),
             media_duration=int(row.get("media_duration") or 0),
             block_id=row.get("block_id"),
+            metadata=dict(row.get("extra") or {}),
             recall=str(row.get("recall") or RECALL_CHUNK),
             graph_entity=row.get("graph_entity"),
             graph_summary=row.get("graph_summary"),

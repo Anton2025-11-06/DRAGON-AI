@@ -64,7 +64,8 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
     mounted_map: dict[str, object] = {}
     skill_paths: list = []
     for p in participants:
-        bundle = await load_mounted(login_user, p["mounts"] or {})
+        bundle = await load_mounted(login_user, p["mounts"] or {},
+                                    trusted=p.get("trusted"))
         mounted_map[p["id"]] = bundle
         skill_paths.extend(bundle.skill_paths or [])
 

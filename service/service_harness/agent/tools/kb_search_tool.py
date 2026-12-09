@@ -5,6 +5,8 @@
 1. 工具层：模型传的 kb_ids 必须 ⊆ 挂载白名单（不传 = 白名单全部）；
 2. 服务层：RagRetrievalService.search_rows 内建 visible_ids(ACTION_USE)——
    白名单里的库授权被收回时，这条链路照样拦得住。
+例外：编排智能体自带的库走 acl_exempt_ids（服务层 authorized_kb_ids 放行），
+其可见性由创建人在编排配置里管理，运行期不再按调用方的库权限二次过滤。
 
 闭包捕获 login_user（ARQ 投递时带的 JWT 载荷 dict）与白名单——工具实例
 每轮随 Toolkit 重建，快照即本轮口径。
@@ -33,7 +35,7 @@ backend_ready = False
 
 # 结果正文每条切片的截断长度：切片可能整篇几千字，kb_search 是「捞资料」
 # 不是「读全文」，太长的正文堆进上下文会挤掉别的工具的输出预算
-CONTENT_MAX_CHARS = 800
+CONTENT_MAX_CHARS = 8000
 
 
 class KbSearchParams(BaseModel):
@@ -81,13 +83,18 @@ def _pick(row: dict, *keys: str) -> Any:
 
 def make_kb_search_tool(login_user: dict, kb_ids: list[int],
                         kb_names: dict[int, str],
-                        kb_descriptions: list[str] | None = None) -> ToolBase:
+                        kb_descriptions: list[str] | None = None,
+                        acl_exempt_ids: list[int] | None = None) -> ToolBase:
     """按本轮挂载白名单构造 kb_search 工具实例（闭包捕获鉴权上下文）。
 
     :param kb_descriptions: 各库的描述列表，拼入工具 description 让 agent 知道每个库的内容范围。
+    :param acl_exempt_ids: 编排配置自带的库 id（调用方可能无 use 权）：检索时这些库
+        跳过服务层的调用方可见性过滤（由创建人在编排里做可见性授权）；页面另勾的库不在其中，
+        仍按调用方权限检索。
     """
     allowed = [int(i) for i in kb_ids or []]
     names = {int(k): v for k, v in (kb_names or {}).items()}
+    acl_exempt = [int(i) for i in acl_exempt_ids or []]
 
     # 工具描述：基础段 + 各库描述（让模型知道检索范围，不会放着工具不用或乱用）
     base_desc = (
@@ -223,7 +230,8 @@ def make_kb_search_tool(login_user: dict, kb_ids: list[int],
                 rows = await RagRetrievalService.search_rows(
                     login_user, kb_ids=effective, query=query, top_k=top_k,
                     with_graph=bool(with_graph), graph_depth=g_depth,
-                    graph_scale=g_scale, graph_source_chunks=True, graph_per_kb=True)
+                    graph_scale=g_scale, graph_source_chunks=True, graph_per_kb=True,
+                    authorized_kb_ids=acl_exempt)
             except Exception as e:  # noqa: BLE001  检索失败回给模型换路走，不炸整轮
                 return ToolChunk(
                     content=[TextBlock(
@@ -246,7 +254,14 @@ def make_kb_search_tool(login_user: dict, kb_ids: list[int],
             for index, row in enumerate(rows, start=1):
                 kb_id = int(_pick(row, "kbId", "kb_id") or 0)
                 kb_name = names.get(kb_id) or _pick(row, "kbName", "kb_name") or kb_id
+                doc_id = int(_pick(row, "docId", "doc_id") or 0)
                 doc_name = _pick(row, "docName", "doc_name") or "(未命名文档)"
+                chunk_id = int(_pick(row, "chunkId", "chunk_id") or 0)
+                chunk_index = int(_pick(row, "chunkIndex", "chunk_index") or 0)
+                chunk_type = str(_pick(row, "chunkType", "chunk_type") or "text")
+                title_path = _pick(row, "titlePath", "title_path") or ""
+                page_num = int(_pick(row, "pageNum", "page_num") or 0)
+                metadata = _pick(row, "metadata") or {}
                 score = float(_pick(row, "score") or 0.0)
                 recall = str(_pick(row, "recall") or "CHUNK").upper()
                 graph_entity = _pick(row, "graphEntity", "graph_entity")
@@ -260,15 +275,28 @@ def make_kb_search_tool(login_user: dict, kb_ids: list[int],
                     graph_hits += 1
                 tag = "（图谱命中" + (f"：{graph_entity}" if graph_entity else "") + "）" \
                     if is_graph else ""
-                lines.append(f"{index}. [{kb_name} / {doc_name} / 相似度 {score:.3f}]{tag}")
+                # 出处行带上文件名/切片号，模型回答时能引用到具体是哪篇的哪一块
+                lines.append(f"{index}. [{kb_name} / {doc_name} / 切片#{chunk_index} "
+                             f"/ 相似度 {score:.3f}]{tag}")
+                # 定位信息（章节路径 / 页码）单独一行，只在有值时出现，不注水
+                locate = " / ".join(x for x in (
+                    f"章节：{title_path}" if title_path else "",
+                    f"第{page_num}页" if page_num else "") if x)
+                if locate:
+                    lines.append(f"   出处：{locate}")
                 lines.append(f"   {content}")
                 if is_graph and graph_summary:
                     lines.append(f"   实体摘要（{graph_entity}）：{graph_summary}")
                 rel_text = "；".join(str(t) for t in graph_triples if t)
                 if is_graph and rel_text:
                     lines.append(f"   相关关系：{rel_text}")
-                hits.append({"kb": str(kb_name), "doc": str(doc_name),
+                hits.append({"kb": str(kb_name), "kb_id": kb_id,
+                             "doc": str(doc_name), "doc_id": doc_id,
+                             "chunk_id": chunk_id, "chunk_index": chunk_index,
+                             "chunk_type": chunk_type,
+                             "title_path": title_path, "page_num": page_num,
                              "score": score, "content": content,
+                             "metadata": metadata,
                              "recall": "GRAPH" if is_graph else "CHUNK",
                              "graph_entity": graph_entity,
                              "graph_summary": graph_summary,
