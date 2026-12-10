@@ -58,7 +58,7 @@ class WorkerSettingsHarness:
     redis_settings = CustomRedisSettings.get_redis_setting(PIPELINE_HARNESS)
 
     # ---------- 并发与超时 ----------
-    max_jobs = 20  # 进程内并发上限：每任务占一条模型流 + 一个沙箱会话
+    max_jobs = 100  # 进程内并发上限：每任务占一条模型流 + 一个沙箱会话
     # 对话轮次含分钟级沙箱命令（冷启动 bootstrap 更慢），不能被 arq 层判死，
     # 给 24h 大值；真正的挂起保护在事件循环（中断检查 + SSE 订阅兜底）
     job_timeout = 86400
