@@ -703,8 +703,8 @@ CREATE TABLE IF NOT EXISTS `tb_workflow_api_key` (
 
 -- =====================================================================================
 -- PART 7  深度探索 Harness 智能体（service_harness + arq harness worker）
---   ReAct 智能体只有会话/消息两张表；运行态（AgentState 记忆窗口/HITL 待答上下文/
---   沙箱绑定）在 Redis（agentscope RedisStorage，user/agent/session 三级 key），
+--   业务事实三张表：会话 / 消息（按轮）/ 执行链路 span 明细；运行态（AgentState 记忆窗口/
+--   HITL 待答上下文/沙箱绑定）在 Redis（agentscope RedisStorage，user/agent/session 三级 key），
 --   沙箱文件在 OpenSandbox（每用户一个 workspace_id），均不在 MySQL。
 -- =====================================================================================
 
@@ -729,7 +729,7 @@ CREATE TABLE IF NOT EXISTS `tb_harness_message` (
     `role`        VARCHAR(16)  NOT NULL COMMENT '角色 USER/ASSISTANT',
     `content`     MEDIUMTEXT   COMMENT '消息正文（ASSISTANT 为最终回复全文）',
     `thinking`    MEDIUMTEXT   COMMENT '思考流全文（仅 ASSISTANT）',
-    `tool_calls`  JSON         COMMENT '工具调用轨迹 [{tool,arguments,result}]（result 裁剪口径同工作流 hide_tool_call_results）',
+    `tool_calls`  JSON         COMMENT '工具调用轨迹（仅入参）[{tool,toolCallId,arguments,purpose}]；返回值/耗时/token 在 tb_harness_trace_step 的 TOOL span（见 7.3）',
     `status`      VARCHAR(16)  NOT NULL DEFAULT 'RUNNING' COMMENT '轮次状态（ASSISTANT 行权威）RUNNING/INTERRUPTING/COMPLETED/FAILED/INTERRUPTED（INTERRUPTING=停止已下达、worker 未收尾，非终态；INTERRUPTED=HITL 挂起等用户答复）',
     `error`       TEXT         COMMENT '失败原因（status=FAILED 时）',
     `model_name`  VARCHAR(128) DEFAULT NULL COMMENT '本轮实际使用的模型标识（ASSISTANT 行，worker 构造模型后回写）',
@@ -739,11 +739,51 @@ CREATE TABLE IF NOT EXISTS `tb_harness_message` (
     `artifacts`   JSON         COMMENT '本轮最终输出物引用 [{name,path,description}]（落 ASSISTANT 行；present_output 工具登记、worker 捕获，前端据此渲染文件卡片并自动预览）',
     `orch_mode`   VARCHAR(16)  NOT NULL DEFAULT 'single' COMMENT '编排模式 single/team/goal/sop（深度探索缺省 single，worker 按它分派流水线）',
     `orch_config_id` BIGINT    NOT NULL DEFAULT 0 COMMENT '编排配置 id（tb_orch_* 主键；深度探索为 0，与 orch_mode 一起派生 Redis AgentState 键）',
+    `trace_summary` JSON        COMMENT '本轮执行链路汇总 {durationMs,modelMs,toolMs,modelCalls,toolCalls,toolFailures,inputTokens,outputTokens,tokensUnknown,stepsCapped,agents[],tools{},retrieval{},artifacts,status}（worker 收尾的 finally 里独立回写，不经 finish_turn：失败轮与被停的半截轮次也要有汇总；span 明细见 7.3）',
     `create_time` DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_hm_turn` (`turn_id`, `role`),
     KEY `idx_hm_session` (`session_id`, `id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='深度探索-消息（按轮 turn 组织）';
+
+-- 7.3 深度探索-执行链路 span 明细表（对齐 service_harness/models/harness_entity.HarnessTraceStep）
+--     一行一个 span，轮内按 seq 定序成树：AGENT（一次 reply 的根）← MODEL（每次 LLM 调用）
+--     ← TOOL（挂最近一个已结束的 MODEL）。只由 arq worker 写（harness_trace.persist_turn_trace，
+--     先按 turn_id 删旧行再批量插），读口在 API 进程；与会话同生命周期（删会话连带清理）。
+--     为什么不是往消息行塞一棵 JSON 树：溯源的第二用途是按工具/成员聚合统计（哪个工具
+--     最慢、失败率多高），那需要 SQL group by，JSON 列只能整读。
+CREATE TABLE IF NOT EXISTS `tb_harness_trace_step` (
+    `id`                 BIGINT       NOT NULL AUTO_INCREMENT,
+    `turn_id`            VARCHAR(64)  NOT NULL COMMENT '轮次 UUID（= tb_harness_message.turn_id）',
+    `session_id`         BIGINT       NOT NULL COMMENT '会话 id（冗余，按会话清理用）',
+    `seq`                INT          NOT NULL DEFAULT 0 COMMENT '轮内到达序（回放与列表排序的唯一依据：同毫秒到达的事件靠它定序，不按时间戳排）',
+    `span_id`            VARCHAR(64)  NOT NULL COMMENT 'span 标识：TOOL=tool_call_id，MODEL=m{所属AGENT.seq}_{iteration}，AGENT=a{reply_id 前 12 位}',
+    `parent_span_id`     VARCHAR(64)  COMMENT '父 span（AGENT 为根 NULL；TOOL 挂该 reply 内最近一个已结束的 MODEL，没有则挂 AGENT）',
+    `kind`               VARCHAR(16)  NOT NULL COMMENT 'AGENT/MODEL/TOOL',
+    `agent_name`         VARCHAR(128) COMMENT '参与者归属（编排一轮多 Agent，取自 ReplyStartEvent.name：leader_x/member_x_i/executor_x…）',
+    `reply_id`           VARCHAR(64)  COMMENT 'agentscope 回复 id（一次 reply 一段）',
+    `iteration`          INT          NOT NULL DEFAULT 0 COMMENT '该回复内第几轮 ReAct（MODEL 自增计数；TOOL 继承所属 MODEL）',
+    `tool_name`          VARCHAR(128) COMMENT '工具名（仅 TOOL；present_output 不落 span）',
+    `model_name`         VARCHAR(128) COMMENT '模型名（仅 MODEL）',
+    `arguments`          MEDIUMTEXT   COMMENT '工具入参全文（仅 TOOL，超 8000 字符截断）',
+    `thinking`           MEDIUMTEXT   COMMENT '该次模型调用期间的思考增量（仅 MODEL；整段全文另在 message.thinking，这里为了还原「第 N 步想了什么 → 调了哪个工具」）',
+    `result_text`        MEDIUMTEXT   COMMENT '工具结果文本（仅 TOOL，超 4000 字符截断并置 truncated）',
+    `result_state`       VARCHAR(16)  COMMENT '工具结果状态（仅 TOOL）success/error/interrupted/denied',
+    `sources`            JSON         COMMENT '检索命中来源（仅 kb_search）[{kb,kb_id,doc,doc_id,chunk_id,chunk_index,chunk_type,title_path,page_num,score,recall,graph_entity}]，故意不含 content（一轮几十条命中正文会把 JSON 列撑爆）',
+    `truncated`          INT          NOT NULL DEFAULT 0 COMMENT 'result_text 是否被裁剪 0-否 1-是',
+    `input_tokens`       INT          NOT NULL DEFAULT 0 COMMENT '仅 MODEL（provider 未上报时为 0，汇总里 tokensUnknown=true）',
+    `output_tokens`      INT          NOT NULL DEFAULT 0,
+    `cache_input_tokens` INT          NOT NULL DEFAULT 0,
+    `duration_ms`        INT          NOT NULL DEFAULT 0 COMMENT '耗时（MODEL：Start→End；TOOL：ToolResultStart→End 的真执行段，入参流式那段算在 MODEL 里）',
+    `started_at`         DATETIME(3)  COMMENT '开始时刻（worker 本机时钟，不用 EventBase.created_at：秒级且多 Agent 并发下不是共同基准）',
+    `finished_at`        DATETIME(3)  COMMENT '结束时刻（报错/被停的半截轮次可能为 NULL）',
+    `error`              TEXT         COMMENT '该步失败原因（MODEL finished_reason≠completed / TOOL state≠success）',
+    `create_time`        DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_hts_span` (`turn_id`, `span_id`),
+    KEY `idx_hts_tool` (`tool_name`, `create_time`),
+    KEY `idx_hts_session` (`session_id`, `id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='深度探索-执行链路 span 明细';
 
 -- -------------------------------------------------------------------------------------
 -- 7.10 智能体编排（四模式各一张表，对齐 service_harness/models/orch_agent.py）

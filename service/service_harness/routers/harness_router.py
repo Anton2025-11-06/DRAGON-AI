@@ -27,7 +27,7 @@ from common.common_arq.queue import (
 )
 from common.common_entity.response_schema import ApiResponse
 from common.common_log.log_init import log
-from common.common_permission.permission import get_login_user
+from common.common_permission.permission import get_login_user, has_permission
 
 from service.service_harness.schemas.harness_schema import (
     ChatReq, SessionCreateReq, SessionUpdateReq,
@@ -193,6 +193,32 @@ async def interrupt_chat(request: Request, turn_id: str):
     if not ok:
         return ApiResponse.error(400, "轮次不存在、不属于你或已结束")
     return ApiResponse.success(message="已请求停止")
+
+
+@chat_router.get("/{turn_id}/trace", summary="本轮执行链路（span 明细 + 轮级汇总）")
+async def get_turn_trace(request: Request, turn_id: str):
+    """链路面板的数据源（气泡上「查看链路」按钮）。
+
+    归属校验在 service 里（沿会话 user_id，ADMIN 也不放行）：turn_id 虽然是 uuid4，
+    但链路里含工具入参与检索命中，不能只靠它的随机性当访问控制。
+    """
+    login_user = await get_login_user(request)
+    data = await HarnessSessionService.trace_detail(login_user, turn_id)
+    if data is None:
+        return ApiResponse.error(400, "轮次不存在或不属于你")
+    return ApiResponse.success(data=data)
+
+
+# ==================== 执行链路聚合（运维视角，本轮只有接口） ====================
+
+trace_router = APIRouter(prefix="/trace", tags=["深度探索-执行链路"])
+
+
+@trace_router.get("/stats", summary="近 N 天链路聚合（工具/成员维度耗时与失败率）")
+@has_permission("ai:harness:trace")
+async def trace_stats(request: Request, days: int = Query(7, ge=1, le=365)):
+    """普通角色要用这个口时再补菜单/权限点种子：has_permission 对 ADMIN 直接放行。"""
+    return ApiResponse.success(data=await HarnessSessionService.trace_stats(days))
 
 
 # ==================== 模型可选清单 ====================

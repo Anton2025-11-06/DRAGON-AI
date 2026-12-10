@@ -17,17 +17,17 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 from uuid import uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, or_, select
 
 from common.common_log.log_init import log
 from common.common_mysql.mysql import mysql_client
 
 from service.service_harness.models.harness_entity import (
-    SESSION_ACTIVE, HarnessMessage, HarnessSession,
+    SESSION_ACTIVE, HarnessMessage, HarnessSession, HarnessTraceStep, KIND_TOOL,
     TURN_COMPLETED, TURN_FAILED, TURN_INTERRUPTED, TURN_INTERRUPTING, TURN_RUNNING,
 )
 from service.service_harness.schemas.harness_schema import (
@@ -94,6 +94,9 @@ def _message_dto(row: HarnessMessage) -> dict:
         "attachments": row.attachments or [],
         # 本轮最终输出物引用（ASSISTANT 行才有，其余行返回空数组）
         "artifacts": row.artifacts or [],
+        # 本轮执行链路汇总（span 明细另走 /chat/{turnId}/trace）：气泡上的统计条
+        # 靠这一列一次读完，不用为每轮再发一次请求
+        "traceSummary": row.trace_summary or {},
         "createTime": row.create_time.strftime("%Y-%m-%d %H:%M:%S") if row.create_time else None,
     }
 
@@ -158,12 +161,18 @@ class HarnessSessionService:
 
     @staticmethod
     async def delete(login_user: dict, session_id: int) -> bool:
-        """删除会话及其全部消息（AgentState 留在 Redis 由过期策略自然回收）。"""
+        """删除会话及其全部消息（AgentState 留在 Redis 由过期策略自然回收）。
+
+        span 明细连带删：它是按 turn_id 挂的，不跟着会话走就会下孤儿行——
+        聚合统计（trace_stats）会把已删会话的工具调用数算进去。
+        """
         user_id = int(login_user.get("user_id") or 0)
         async with mysql_client.get_session() as session:
             row = await session.get(HarnessSession, session_id)
             if row is None or row.user_id != user_id:
                 return False
+            await session.execute(delete(HarnessTraceStep)
+                                  .where(HarnessTraceStep.session_id == session_id))
             await session.execute(delete(HarnessMessage)
                                   .where(HarnessMessage.session_id == session_id))
             await session.delete(row)
@@ -182,6 +191,98 @@ class HarnessSessionService:
                 select(HarnessMessage).where(HarnessMessage.session_id == session_id)
                 .order_by(HarnessMessage.id))).scalars().all()
             return [_message_dto(r) for r in rows]
+
+    # ==================== 执行链路溯源 ====================
+
+    @staticmethod
+    async def trace_detail(login_user: dict, turn_id: str) -> Optional[dict]:
+        """一轮的执行链路（span 明细 + 轮级汇总）。
+
+        归属沿用会话 user_id：ADMIN 也不放行他人会话（链路里带着工具入参与检索
+        命中原文，比正文更敏感）。轮次不存在返回 None；span 表还没建（旧库未跑
+        升级脚本）时 steps 为空、summary 读列也为空，前端退化成「暂无链路」而不是 500。
+        """
+        from service.service_harness.services.harness_trace import load_turn_steps
+
+        user_id = int(login_user.get("user_id") or 0)
+        async with mysql_client.get_session() as session:
+            row = (await session.execute(
+                select(HarnessMessage.session_id, HarnessMessage.trace_summary)
+                .where(HarnessMessage.turn_id == turn_id,
+                       HarnessMessage.role == ROLE_ASSISTANT)
+            )).one_or_none()
+            if row is None:
+                return None
+            session_id, summary = int(row[0]), row[1] or {}
+            sess = await session.get(HarnessSession, session_id)
+            if sess is None or sess.user_id != user_id:
+                return None
+        # 明细自己开一个 session 读（harness_trace 的统一读口，老库缺表也不抛）
+        return {"turnId": turn_id, "sessionId": session_id,
+                "summary": summary, "steps": await load_turn_steps(turn_id)}
+
+    @staticmethod
+    async def trace_stats(days: int = 7) -> dict:
+        """近 N 天的链路聚合：哪个工具最慢/最容易失败、哪个成员最贵。
+
+        只读 step 表、不看会话归属：这是运维视角的聚合而不是某个人的对话，所以
+        收口在路由的 @has_permission 上（ADMIN 天然放行）。能这样聚合正是当初
+        把 span 拆成明细表而不是往消息行塞一棵 JSON 树的原因。
+        """
+        window = max(1, min(int(days or 7), 365))
+        since = datetime.now() - timedelta(days=window)
+        failed = or_(
+            (HarnessTraceStep.result_state.isnot(None))
+            & (HarnessTraceStep.result_state != "success"),
+            HarnessTraceStep.error.isnot(None),
+        )
+        fail_sum = func.sum(case((failed, 1), else_=0))
+        tokens_sum = func.sum(HarnessTraceStep.input_tokens
+                              + HarnessTraceStep.output_tokens)
+        async with mysql_client.get_session() as session:
+            tool_rows = (await session.execute(
+                select(HarnessTraceStep.tool_name, func.count(), fail_sum,
+                       func.avg(HarnessTraceStep.duration_ms),
+                       func.max(HarnessTraceStep.duration_ms),
+                       func.sum(HarnessTraceStep.duration_ms))
+                .where(HarnessTraceStep.create_time >= since,
+                       HarnessTraceStep.kind == KIND_TOOL)
+                .group_by(HarnessTraceStep.tool_name)
+            )).all()
+            agent_rows = (await session.execute(
+                select(HarnessTraceStep.agent_name, func.count(), fail_sum,
+                       func.avg(HarnessTraceStep.duration_ms),
+                       func.max(HarnessTraceStep.duration_ms), tokens_sum)
+                .where(HarnessTraceStep.create_time >= since)
+                .group_by(HarnessTraceStep.agent_name)
+            )).all()
+            totals = (await session.execute(
+                select(func.count(), func.count(func.distinct(HarnessTraceStep.turn_id)),
+                       fail_sum, tokens_sum)
+                .where(HarnessTraceStep.create_time >= since)
+            )).one()
+
+        def _num(value) -> int:
+            return int(value or 0)
+
+        tools = sorted(({"tool": r[0] or "unknown", "calls": _num(r[1]),
+                         "failures": _num(r[2]), "avgMs": _num(r[3]),
+                         "maxMs": _num(r[4]), "totalMs": _num(r[5])}
+                        for r in tool_rows),
+                       key=lambda item: (-item["totalMs"], -item["calls"]))
+        agents = sorted(({"agent": r[0] or "unknown", "steps": _num(r[1]),
+                          "failures": _num(r[2]), "avgMs": _num(r[3]),
+                          "maxMs": _num(r[4]), "totalTokens": _num(r[5])}
+                         for r in agent_rows),
+                        key=lambda item: (-item["totalTokens"], -item["steps"]))
+        return {
+            "days": window,
+            "since": since.strftime("%Y-%m-%d %H:%M:%S"),
+            "totals": {"steps": _num(totals[0]), "turns": _num(totals[1]),
+                       "failures": _num(totals[2]), "totalTokens": _num(totals[3])},
+            "tools": tools,
+            "agents": agents,
+        }
 
     # ==================== 模型可选清单 ====================
 

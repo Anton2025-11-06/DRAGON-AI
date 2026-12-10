@@ -25,8 +25,12 @@ from service.service_harness.models.harness_entity import (
     TURN_COMPLETED, TURN_INTERRUPTED,
 )
 from service.service_harness.services.harness_pubsub import (
-    EVT_TEXT_DELTA, EVT_THINKING_DELTA, EVT_TOOL_COMPLETED, EVT_TOOL_STARTED,
-    EVT_TURN_ARTIFACTS,
+    EVT_MODEL_COMPLETED, EVT_TEXT_DELTA, EVT_THINKING_DELTA, EVT_TOOL_COMPLETED,
+    EVT_TOOL_RESULT_COMPLETED, EVT_TOOL_STARTED, EVT_TURN_ARTIFACTS, EVT_TURN_USAGE,
+)
+from service.service_harness.services.harness_trace import (
+    TraceCollector, model_frame, observed_status, persist_turn_trace,
+    tool_result_frame,
 )
 
 
@@ -35,8 +39,10 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
     """跑一轮多 Agent 流水线编排（team/goal/sop），返回终态结果 dict。"""
     from agentscope.app.storage import RedisStorage, SessionConfig
     from agentscope.event import (
-        HintBlockEvent, TextBlockDeltaEvent, ThinkingBlockDeltaEvent,
+        HintBlockEvent, ModelCallEndEvent, ModelCallStartEvent, ReplyEndEvent,
+        ReplyStartEvent, TextBlockDeltaEvent, ThinkingBlockDeltaEvent,
         ToolCallDeltaEvent, ToolCallEndEvent, ToolCallStartEvent,
+        ToolResultEndEvent, ToolResultStartEvent, ToolResultTextDeltaEvent,
     )
     from agentscope.message import UserMsg
     from agentscope.state import AgentState
@@ -84,6 +90,10 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
     calls: dict[str, tuple[str, list[str]]] = {}
     artifacts: list[dict] = []
     interrupted = False
+    # 执行链路采集：编排一轮里多个成员共用一个 collector，归属靠 ReplyStartEvent.name
+    # 分拆（leader_x / member_x_i / executor_x…），兜底名只在真没收到过该事件时用
+    collector = TraceCollector(turn_id, session_id, f"{mode}_pipeline")
+    trace_summary: dict | None = None
 
     built: dict = {}
     async with RedisStorage(**storage_opts) as storage:
@@ -106,8 +116,11 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                         thinking_chunks.append(evt.delta)
                         await _publish(turn_id, EVT_THINKING_DELTA,
                                        {"content": evt.delta})
+                        collector.on_thinking_delta(evt.reply_id, evt.delta)
                     elif isinstance(evt, ToolCallStartEvent):
                         calls[evt.tool_call_id] = (evt.tool_call_name, [])
+                        collector.on_tool_call_start(evt.reply_id, evt.tool_call_id,
+                                                     evt.tool_call_name)
                         if evt.tool_call_name != "present_output":
                             await _publish(turn_id, EVT_TOOL_STARTED,
                                            {"tool": evt.tool_call_name,
@@ -117,6 +130,8 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                     elif isinstance(evt, ToolCallEndEvent):
                         name, arg_chunks = calls.pop(evt.tool_call_id, ("", []))
                         arguments = "".join(arg_chunks)
+                        collector.on_tool_call_end(evt.reply_id, evt.tool_call_id,
+                                                   arguments)
                         if name == "present_output":
                             known = {a["path"] for a in artifacts}
                             for item in _parse_present_output_args(arguments):
@@ -142,6 +157,34 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                         # 闸门纠正提醒 → turn.nudge（与 _stream_reply 同一处口径，
                         # 其余来源的 hint 不发帧）
                         await _publish_nudge_frame(turn_id, evt)
+                    elif isinstance(evt, ReplyStartEvent):
+                        # 团队并发下各成员的 reply_id 不同，name 就是归属（不串的关键）
+                        collector.on_reply_start(evt.reply_id, evt.name)
+                    elif isinstance(evt, ReplyEndEvent):
+                        collector.on_reply_end(evt.reply_id,
+                                               getattr(evt, "finished_reason", None),
+                                               getattr(evt, "error", None))
+                    elif isinstance(evt, ModelCallStartEvent):
+                        collector.on_model_start(evt.reply_id, evt.model_name)
+                    elif isinstance(evt, ModelCallEndEvent):
+                        step = collector.on_model_end(evt.reply_id, evt.input_tokens,
+                                                      evt.output_tokens,
+                                                      evt.cache_input_tokens,
+                                                      evt.finished_reason)
+                        await _publish(turn_id, EVT_MODEL_COMPLETED,
+                                       model_frame(step, collector.usage()))
+                    elif isinstance(evt, ToolResultStartEvent):
+                        collector.on_tool_result_start(evt.tool_call_id, evt.reply_id,
+                                                       evt.tool_call_name)
+                    elif isinstance(evt, ToolResultTextDeltaEvent):
+                        collector.on_tool_result_text_delta(evt.tool_call_id, evt.delta)
+                    elif isinstance(evt, ToolResultEndEvent):
+                        step = collector.on_tool_result_end(
+                            evt.tool_call_id, getattr(evt, "state", None),
+                            getattr(evt, "metadata", None), reply_id=evt.reply_id)
+                        if step:
+                            await _publish(turn_id, EVT_TOOL_RESULT_COMPLETED,
+                                           tool_result_frame(step))
             interrupted = await _run_with_stop_watch(turn_id, _consume_events)
             if interrupted:
                 # 用户点停止：以流水线为口发 UserInterruptEvent 闭合挂起工具调用（尽力）
@@ -166,6 +209,23 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                     user_id=user_key, agent_id=agent_id_key,
                     config=SessionConfig(workspace_id=ws_id),
                     session_id=session_key, state=state)
+            # 执行链路落库 + 定稿汇总帧（与 _stream_reply 同一处口径：报错/被停的
+            # 半截轮次也要有链路，persist 内部已降级为 warning）
+            collector.note_artifacts(len(artifacts))
+            trace_summary = await persist_turn_trace(
+                turn_id, session_id, collector, observed_status(interrupted))
+            if trace_summary:
+                await _publish(turn_id, EVT_TURN_USAGE, {"summary": trace_summary})
+
+    if trace_summary:
+        log.info("orch pipeline timing turn={} mode={} total={}ms model={}ms/{}次 "
+                 "tool={}ms/{}次(失败 {}) token {}/{} agents={}",
+                 turn_id, mode, trace_summary.get("durationMs"),
+                 trace_summary.get("modelMs"), trace_summary.get("modelCalls"),
+                 trace_summary.get("toolMs"), trace_summary.get("toolCalls"),
+                 trace_summary.get("toolFailures"), trace_summary.get("inputTokens"),
+                 trace_summary.get("outputTokens"),
+                 [a.get("name") for a in (trace_summary.get("agents") or [])])
 
     # 终态判定：用户中断 > HITL 挂起（任一参与者有待答）> 完成
     if interrupted:
@@ -174,6 +234,7 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                 "thinking": "".join(thinking_chunks) or None,
                 "tool_calls": tool_calls_trace or None,
                 "artifacts": artifacts or None,
+                "trace": trace_summary,
                 "error": "用户中断了本轮回复"}
     awaiting, awaiting_agent = _find_awaiting(built["agents"])
     if awaiting:
@@ -187,6 +248,7 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                 "thinking": "".join(thinking_chunks) or None,
                 "tool_calls": tool_calls_trace or None,
                 "artifacts": artifacts or None,
+                "trace": trace_summary,
                 "error": error, "question": question,
                 "pending": _pending_questions(awaiting)}
     return {"status": TURN_COMPLETED,
@@ -194,6 +256,7 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
             "thinking": "".join(thinking_chunks) or None,
             "tool_calls": tool_calls_trace or None,
             "artifacts": artifacts or None,
+            "trace": trace_summary,
             "error": None}
 
 

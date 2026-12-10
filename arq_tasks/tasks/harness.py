@@ -45,9 +45,14 @@ from service.service_harness.models.harness_entity import (
     TURN_COMPLETED, TURN_FAILED, TURN_INTERRUPTED, TURN_INTERRUPTING, TURN_RUNNING,
 )
 from service.service_harness.services.harness_pubsub import (
-    EVT_TEXT_DELTA, EVT_THINKING_DELTA, EVT_TOOL_COMPLETED, EVT_TOOL_STARTED,
+    EVT_MODEL_COMPLETED, EVT_TEXT_DELTA, EVT_THINKING_DELTA,
+    EVT_TOOL_COMPLETED, EVT_TOOL_RESULT_COMPLETED, EVT_TOOL_STARTED,
     EVT_TURN_ARTIFACTS, EVT_TURN_COMPLETED, EVT_TURN_FAILED, EVT_TURN_INTERRUPTED,
-    EVT_TURN_NUDGE, publish_turn_event,
+    EVT_TURN_NUDGE, EVT_TURN_USAGE, publish_turn_event,
+)
+from service.service_harness.services.harness_trace import (
+    TraceCollector, model_frame, observed_status, persist_turn_trace,
+    tool_result_frame,
 )
 # 帧协议说明：终态帧（turn.completed / turn.interrupted / turn.failed）在本文件
 # 里只有一个出口——run_harness_turn 收尾处。reply_stream 循环内不发终态帧
@@ -588,8 +593,10 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
     # 事件转换与累积都在 worker 完成（harness_pubsub 保持纯通道，不 import
     # agentscope——API 进程不装 agentscope 也能起服务）
     from agentscope.event import (
-        HintBlockEvent, TextBlockDeltaEvent, ThinkingBlockDeltaEvent,
+        HintBlockEvent, ModelCallEndEvent, ModelCallStartEvent, ReplyEndEvent,
+        ReplyStartEvent, TextBlockDeltaEvent, ThinkingBlockDeltaEvent,
         ToolCallDeltaEvent, ToolCallEndEvent, ToolCallStartEvent,
+        ToolResultEndEvent, ToolResultStartEvent, ToolResultTextDeltaEvent,
     )
     from agentscope.message import UserMsg
     from agentscope.state import AgentState
@@ -629,6 +636,10 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
     # present_output 登记的最终输出物累积 [{name,path,description}]（按 path 去重）
     artifacts: list[dict] = []
     interrupted = False
+    # 执行链路采集（span 明细 + 轮级汇总）：与事件消费同一处喂，不管本轮是完成、
+    # 报错还是被点停止，finally 里都能把已经走过的那半截链路落库
+    collector = TraceCollector(turn_id, session_id, agent_name)
+    trace_summary: dict | None = None
 
     async with RedisStorage(**storage_opts) as storage:
         record = await storage.get_session(user_id=user_key, agent_id=agent_id,
@@ -672,8 +683,15 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                         thinking_chunks.append(evt.delta)
                         await _publish(turn_id, EVT_THINKING_DELTA,
                                        {"content": evt.delta})
+                        # 按步拆一份思考：整段在 message.thinking，这里还原的是
+                        # 「第 N 次模型调用期间想了什么」
+                        collector.on_thinking_delta(evt.reply_id, evt.delta)
                     elif isinstance(evt, ToolCallStartEvent):
                         calls[evt.tool_call_id] = (evt.tool_call_name, [])
+                        # present_output 也喂给采集器（占一个 seq 保轮内序号连续），
+                        # 落库时才把它排除（见 harness_trace.EXCLUDED_SPAN_TOOLS）
+                        collector.on_tool_call_start(evt.reply_id, evt.tool_call_id,
+                                                     evt.tool_call_name)
                         # present_output 是收尾登记工具，不作为用户可见的工具行进对话
                         #（它的产物走下面的 turn.artifacts 帧渲染成文件卡片），故不发
                         # tool.started；仍需登记进 calls 以便 End 取到工具名与累积入参
@@ -686,6 +704,8 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                     elif isinstance(evt, ToolCallEndEvent):
                         name, arg_chunks = calls.pop(evt.tool_call_id, ("", []))
                         arguments = "".join(arg_chunks)
+                        collector.on_tool_call_end(evt.reply_id, evt.tool_call_id,
+                                                   arguments)
                         if name == "present_output":
                             # 收尾登记：不进 tool_calls_trace、不发 tool.completed，改按
                             # path 去重合并进 artifacts，发累积快照帧（前端整表替换）
@@ -716,8 +736,40 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                         # 自主性闸门推它继续干活 → turn.nudge（前端可见的一行提醒）；
                         # 其余来源的 hint（运行时状态注入）在这一步直接落空
                         await _publish_nudge_frame(turn_id, evt)
-                    # ReplyEndEvent 不发帧（终态帧唯一出口见模块头说明）；
-                    # ToolResult* / *Start 事件 M1 也不发帧，落库素材不收
+                    elif isinstance(evt, ReplyStartEvent):
+                        # 编排一轮里多个成员，ReplyStartEvent.name 就是这一步的归属
+                        collector.on_reply_start(evt.reply_id, evt.name)
+                    elif isinstance(evt, ReplyEndEvent):
+                        # 只收链路、不发终态帧（终态帧唯一出口见模块头说明）
+                        collector.on_reply_end(evt.reply_id,
+                                               getattr(evt, "finished_reason", None),
+                                               getattr(evt, "error", None))
+                    elif isinstance(evt, ModelCallStartEvent):
+                        collector.on_model_start(evt.reply_id, evt.model_name)
+                    elif isinstance(evt, ModelCallEndEvent):
+                        step = collector.on_model_end(evt.reply_id, evt.input_tokens,
+                                                      evt.output_tokens,
+                                                      evt.cache_input_tokens,
+                                                      evt.finished_reason)
+                        await _publish(turn_id, EVT_MODEL_COMPLETED,
+                                       model_frame(step, collector.usage()))
+                    elif isinstance(evt, ToolResultStartEvent):
+                        # 工具真正开跑的那一刻（入参流式那一段算在 MODEL span 里）
+                        collector.on_tool_result_start(evt.tool_call_id, evt.reply_id,
+                                                       evt.tool_call_name)
+                    elif isinstance(evt, ToolResultTextDeltaEvent):
+                        # 结果只攒不发帧（不逐字推，见 EVT_TOOL_RESULT_DELTA 注释）
+                        collector.on_tool_result_text_delta(evt.tool_call_id, evt.delta)
+                    elif isinstance(evt, ToolResultEndEvent):
+                        # metadata 里带 kb_search 的结构化命中，检索引用就来自这里
+                        step = collector.on_tool_result_end(
+                            evt.tool_call_id, getattr(evt, "state", None),
+                            getattr(evt, "metadata", None), reply_id=evt.reply_id)
+                        if step:
+                            await _publish(turn_id, EVT_TOOL_RESULT_COMPLETED,
+                                           tool_result_frame(step))
+            # 未识别的事件（DataBlock* / ExceedMaxIters 等）在这里自然落空：帧协议
+            # 只发前端认得的那几类，老页面遇到新增帧也走 default 忽略
 
             # 真取消：用户点了停止即打断正在跑的那次模型/工具调用，不等下一个
             # 事件间隙。被取消时 state 里可能留着未闭合的工具调用——下面闭合它
@@ -756,6 +808,25 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                 user_id=user_key, agent_id=agent_id,
                 config=SessionConfig(workspace_id=ws_id),
                 session_id=session_key, state=agent.state)
+            # 执行链路落库 + 定稿汇总帧：与 upsert_session 同层、不挂 finish_turn 的
+            # 参数通道——本轮无论是完成、报错还是被点停止，都要有已走过的那段链路可看
+            #（persist 内部已 try/except 降级为 warning，不会把对话带崩）
+            collector.note_artifacts(len(artifacts))
+            trace_summary = await persist_turn_trace(
+                turn_id, session_id, collector, observed_status(interrupted))
+            if trace_summary:
+                await _publish(turn_id, EVT_TURN_USAGE, {"summary": trace_summary})
+
+    if trace_summary:
+        # 分段耗时：一轮慢在模型还是慢在工具，看这一行就能分掉一半问题
+        log.info("harness turn timing turn={} total={}ms model={}ms/{}次 tool={}ms/{}次"
+                 "(失败 {}) token {}/{} retrieval={} status={}",
+                 turn_id, trace_summary.get("durationMs"), trace_summary.get("modelMs"),
+                 trace_summary.get("modelCalls"), trace_summary.get("toolMs"),
+                 trace_summary.get("toolCalls"), trace_summary.get("toolFailures"),
+                 trace_summary.get("inputTokens"), trace_summary.get("outputTokens"),
+                 (trace_summary.get("retrieval") or {}).get("hits"),
+                 trace_summary.get("status"))
 
     # 终态判定顺序：用户中断 > HITL 挂起 > 完成
     if interrupted:
@@ -764,6 +835,7 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                 "thinking": "".join(thinking_chunks) or None,
                 "tool_calls": tool_calls_trace or None,
                 "artifacts": artifacts or None,
+                "trace": trace_summary,
                 "error": "用户中断了本轮回复"}
     awaiting = agent.state.get_awaiting_tool_calls(agent.name)
     if awaiting:
@@ -780,6 +852,7 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                 "thinking": "".join(thinking_chunks) or None,
                 "tool_calls": tool_calls_trace or None,
                 "artifacts": artifacts or None,
+                "trace": trace_summary,
                 "error": error,
                 "question": question,
                 "pending": pending}
@@ -788,6 +861,7 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
             "thinking": "".join(thinking_chunks) or None,
             "tool_calls": tool_calls_trace or None,
             "artifacts": artifacts or None,
+            "trace": trace_summary,
             "error": None}
 
 

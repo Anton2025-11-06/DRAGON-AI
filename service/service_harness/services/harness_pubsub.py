@@ -14,6 +14,11 @@
 ``tool.completed`` 的 payload 可能带 ``purpose``：模型在这次工具调用的入参里
 写的用途一句话，前端把它当工具行标题（注入/取值口径见
 service/service_harness/agent/tools/purpose.py）。
+
+执行链路溯源帧（非终态，前端不认识时直接忽略，老页面照常工作）：
+- ``model.completed``：一次 LLM 调用结束（token/耗时/第几轮 ReAct + 累计 usage）；
+- ``tool.result.completed``：一次工具执行结束（结果摘要/状态/耗时/检索来源条数）；
+- ``turn.usage``：本轮收尾、终态帧之前发一次的定稿汇总。
 """
 from __future__ import annotations
 
@@ -41,8 +46,16 @@ EVT_TEXT_DELTA = "text.delta"
 EVT_THINKING_DELTA = "thinking.delta"
 EVT_TOOL_STARTED = "tool.started"
 EVT_TOOL_COMPLETED = "tool.completed"
+# 工具结果只发整段摘要（tool.result.completed），**不逐字推**：结果动辄几 KB，
+# 跟着 token 流一起推会抢走正文的带宽，而用户看工具结果本来就是折叠后按需展开
 EVT_TOOL_RESULT_DELTA = "tool.result.delta"
 EVT_TOOL_RESULT_COMPLETED = "tool.result.completed"
+# 一次 LLM 调用结束帧（span 级溯源）：payload 见 harness_trace.model_frame——
+# spanId/iteration/modelName/input&outputTokens/durationMs + 累计 usage 快照。
+# usage 是累计值，前端顶部统计条据此原地更新，不需要额外的 token 帧
+EVT_MODEL_COMPLETED = "model.completed"
+# 本轮定稿汇总帧（收尾时、终态帧之前发一次）：payload {"summary": 轮级 trace_summary}
+EVT_TURN_USAGE = "turn.usage"
 # 本轮最终输出物清单帧（present_output 工具声明的交付文件，非终态帧）：
 # payload {"artifacts": [{name,path,description}]}，实时流发累积快照、前端整表替换
 EVT_TURN_ARTIFACTS = "turn.artifacts"
@@ -115,7 +128,8 @@ async def _db_turn_row(turn_id: str) -> Optional[HarnessMessage]:
 def _row_snapshot(row: HarnessMessage) -> dict:
     """在 session 关闭前把兜底需要的字段拷出来（ORM 属性离开 session 不可读）。"""
     return {"status": row.status, "content": row.content, "thinking": row.thinking,
-            "tool_calls": row.tool_calls, "error": row.error, "artifacts": row.artifacts}
+            "tool_calls": row.tool_calls, "error": row.error, "artifacts": row.artifacts,
+            "trace_summary": row.trace_summary}
 
 
 async def _final_frame_from_snapshot(turn_id: str, snap: dict) -> Optional[str]:
@@ -183,14 +197,55 @@ async def subscribe_turn_events(turn_id: str) -> AsyncIterator[str]:
 async def _replay_finished_turn(turn_id: str, snap: dict) -> AsyncIterator[str]:
     """把已终态的一轮补成事件流（晚订阅者补看；帧形状与实时流一致）。
 
-    顺序按「思考 → 工具轨迹 → 正文 → 终态」还原：前端按 type 增量渲染，
-    回放帧与实时帧走同一套拼接口径。
+    有 span 明细（本次改造之后跑的轮次）就按 ``seq`` 复现真实时序：思考按步拆、
+    工具带结果与耗时、每次模型调用一行 token；没明细（改造之前的老行）退回
+    「思考 → 工具轨迹 → 正文」的老口径，历史会话刷新观感不变。
+
+    工具行一律以 ``tool_calls`` 列为底：span 只存真正执行过的那几步（present_output
+    不落 span），列里多出来、span 里没有的调用补发在末尾，保证回放的工具行数
+    不会少于刷新前页面已经看到的。
     """
+    # 函数内 import：读明细与拼帧形状都住在 harness_trace，模块顶层拉会把两个
+    # 模块的导入顺序绑死（回放侧不装 agentscope 也要能跑，harness_trace 满足这点）
+    from service.service_harness.services.harness_trace import (
+        load_turn_steps, model_frame, tool_result_frame,
+    )
+
     yield sse_frame(EVT_TURN_STARTED, turn_id, {})
-    if snap["thinking"]:
+    steps = await load_turn_steps(turn_id)
+    calls = [c for c in (snap["tool_calls"] or []) if isinstance(c, dict)]
+    emitted: set = set()
+    span_thinking = False
+    if steps:
+        usage = {"inputTokens": 0, "outputTokens": 0, "modelCalls": 0}
+        for st in steps:
+            if st.get("thinking"):
+                span_thinking = True
+                yield sse_frame(EVT_THINKING_DELTA, turn_id,
+                                {"content": st["thinking"]})
+            kind = st.get("kind")
+            if kind == "MODEL":
+                usage["inputTokens"] += int(st.get("inputTokens") or 0)
+                usage["outputTokens"] += int(st.get("outputTokens") or 0)
+                usage["modelCalls"] += 1
+                yield sse_frame(EVT_MODEL_COMPLETED, turn_id,
+                                model_frame(st, dict(usage)))
+            elif kind == "TOOL":
+                tool = st.get("tool") or ""
+                call_id = st.get("spanId")
+                emitted.add(call_id)
+                yield sse_frame(EVT_TOOL_STARTED, turn_id, {"tool": tool,
+                                                            "toolCallId": call_id})
+                yield sse_frame(EVT_TOOL_COMPLETED, turn_id,
+                                _tool_completed_payload(st, calls))
+                yield sse_frame(EVT_TOOL_RESULT_COMPLETED, turn_id,
+                                tool_result_frame(st))
+    if snap["thinking"] and (not steps or not span_thinking):
+        # 无明细（老行）或 span 里根本没采到思考（事件序异常/步数超上限）：
+        # 整段前置一帧，宁可得不到「第几步想的」也不能把思考丢了
         yield sse_frame(EVT_THINKING_DELTA, turn_id, {"content": snap["thinking"]})
-    for call in (snap["tool_calls"] or []):
-        if not isinstance(call, dict):
+    for call in calls:
+        if call.get("toolCallId") in emitted:
             continue
         tool = str(call.get("tool") or "")
         yield sse_frame(EVT_TOOL_STARTED, turn_id, {"tool": tool,
@@ -204,12 +259,27 @@ async def _replay_finished_turn(turn_id: str, snap: dict) -> AsyncIterator[str]:
         yield sse_frame(EVT_TOOL_COMPLETED, turn_id, completed_payload)
     if snap["content"]:
         yield sse_frame(EVT_TEXT_DELTA, turn_id, {"content": snap["content"]})
-    # 输出物帧：正文之后、终态帧之前（实时流同口径），只在有登记时补发
+    # 输出物帧：正文之后、汇总帧之前（实时流同口径），只在有登记时补发
     if snap.get("artifacts"):
         yield sse_frame(EVT_TURN_ARTIFACTS, turn_id, {"artifacts": snap["artifacts"]})
+    # 定稿汇总：本轮刷新后看到的统计条与实时流里 turn.usage 那一帧同一个数
+    if snap.get("trace_summary"):
+        yield sse_frame(EVT_TURN_USAGE, turn_id, {"summary": snap["trace_summary"]})
     frame = await _final_frame_from_snapshot(turn_id, snap)
     if frame:
         yield frame
+
+
+def _tool_completed_payload(step: dict, calls: list) -> dict:
+    """由 TOOL span 回推 tool.completed 帧（与老口径同形状，purpose 只活在列里）。"""
+    call_id = step.get("spanId")
+    payload = {"tool": step.get("tool") or "", "toolCallId": call_id,
+               "arguments": step.get("arguments")}
+    for call in calls:
+        if call.get("toolCallId") == call_id and call.get("purpose"):
+            payload["purpose"] = call.get("purpose")
+            break
+    return payload
 
 
 async def stream_turn_frames(turn_id: str) -> AsyncIterator[str]:

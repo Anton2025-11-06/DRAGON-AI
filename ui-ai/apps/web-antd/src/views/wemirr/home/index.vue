@@ -16,6 +16,7 @@ import {
 import { useAccessStore } from '@vben/stores';
 
 import {
+  ApartmentOutlined,
   ApiOutlined,
   ArrowLeftOutlined,
   BulbOutlined,
@@ -73,8 +74,14 @@ type Segment =
       tool: string;
       arguments: string;
       done: boolean;
+      /** 真执行段耗时（tool.result.completed 回填，只有 span 采集上线后的轮次有） */
+      durationMs?: number;
       /** 模型在这次调用入参里写的用途（工具行标题首选文案，可能缺失） */
       purpose?: string;
+      /** 结果摘要（后端截到 400 字，全文在链路弹窗里看） */
+      resultPreview?: string;
+      /** 执行结果状态 success/error/interrupted/denied（非 success 时工具行标红） */
+      state?: string;
     };
 
 /** 工具技术名 → 中文动作名：模型没写 purpose 时的次级回落标题 */
@@ -187,6 +194,58 @@ function thinkingHint(text: string): string {
   return clip(lines.at(-1) ?? '', THINKING_HINT_MAX);
 }
 
+/** 耗时读数：气泡那行统计宽度有限，12.3s 比 12345ms 一眼可读 */
+function fmtTraceMs(ms: number | undefined): string {
+  const v = Number(ms || 0);
+  if (v < 1000) return `${v} ms`;
+  if (v < 60_000) return `${(v / 1000).toFixed(1)} s`;
+  return `${Math.floor(v / 60_000)} 分 ${Math.round((v % 60_000) / 1000)} 秒`;
+}
+
+/** token 缩写：12800 → 12.8k（统计条里摆全数字会把气泡顶宽） */
+function fmtTraceTokens(value: number | undefined): string {
+  const v = Number(value || 0);
+  return v >= 10_000 ? `${(v / 1000).toFixed(1)}k` : String(v);
+}
+
+/**
+ * 气泡末尾的一行统计摘要（数据源 traceSummary / turn.usage 帧）。
+ *
+ * 计数全 0 就返回空串——本次改造之前的老轮子本来就没有这些原料，那时整块不渲染，
+ * 而不是给人看一行「模型 0 次 · 工具 0 次」。
+ */
+function traceSummaryHint(usage?: Partial<api.TraceSummary>): string {
+  if (!usage) return '';
+  const bits: string[] = [];
+  if (usage.durationMs) bits.push(`耗时 ${fmtTraceMs(usage.durationMs)}`);
+  if (usage.modelCalls) bits.push(`模型 ${usage.modelCalls} 次`);
+  if (usage.toolCalls) {
+    bits.push(
+      `工具 ${usage.toolCalls} 次${usage.toolFailures ? `（失败 ${usage.toolFailures}）` : ''}`,
+    );
+  }
+  bits.push(
+    usage.tokensUnknown
+      ? 'tokens 未上报'
+      : `tokens ${fmtTraceTokens(usage.inputTokens)}/${fmtTraceTokens(usage.outputTokens)}`,
+  );
+  const hits = usage.retrieval?.hits || 0;
+  if (hits) bits.push(`检索命中 ${hits}`);
+  if (usage.artifacts) bits.push(`输出物 ${usage.artifacts}`);
+  // 只剩 tokens 一项（没调模型也没调工具）等于没信息，不渲染
+  return bits.length > 1 ? bits.join(' · ') : '';
+}
+
+/** 工具行是否执行失败（state 非 success，或 denied/interrupted 这类非正常收口） */
+function toolFailed(seg: Segment): boolean {
+  return (
+    seg.kind === 'tool' &&
+    !!seg.state &&
+    seg.state !== 'success' &&
+    seg.state !== 'running'
+  );
+}
+
 /** 提醒正文剔掉 <system-reminder> 外壳：那是给模型的分隔标记，不是给人看的正文 */
 function unwrapReminder(text: string): string {
   return text.replaceAll(/<\/?system-reminder>/gu, '').trim();
@@ -244,6 +303,11 @@ interface ChatMsg {
   attachments?: api.HarnessAttachment[];
   /** 本轮最终输出物（present_output 登记；文件卡片 + 自动预览，assistant 气泡展示） */
   artifacts?: api.HarnessArtifact[];
+  /**
+   * 本轮执行链路汇总（实时流由 model.completed/turn.usage 帧维护，历史行取
+   * traceSummary 列）：Partial 是因为运行中只有 token 累计快照，定稿才是完整 summary
+   */
+  usage?: Partial<api.TraceSummary>;
 }
 
 /** 已挂载条目 */
@@ -303,6 +367,7 @@ interface UploadEntry {
 export default defineComponent({
   name: 'Harnes智能体ExplorerPage',
   components: {
+    ApartmentOutlined,
     ApiOutlined,
     ArrowLeftOutlined,
     BulbOutlined,
@@ -318,6 +383,9 @@ export default defineComponent({
     DoubleRightOutlined,
     EditOutlined,
     ExclamationCircleOutlined,
+    ExecutionTraceModal: defineAsyncComponent(
+      () => import('./ExecutionTraceModal.vue'),
+    ),
     FileTextFilled,
     FolderFilled,
     HolderOutlined,
@@ -831,6 +899,12 @@ export default defineComponent({
       path: '',
       size: 0,
     });
+    // 执行链路弹窗：只登记「看哪一轮」，span 明细由弹窗自己拉接口（一轮几百行，
+    // 预先塞进消息列表会把历史接口撑大，而 99% 的轮次根本没人点开）
+    const traceModal = reactive<{ open: boolean; turnId: string }>({
+      open: false,
+      turnId: '',
+    });
     // ==================== 文件上传（多文件、逐个顺序、各自进度）====================
     /** 单文件上限 200MB（与后端 UPLOAD_MAX 对齐） */
     const MAX_UPLOAD_MB = 200;
@@ -1095,6 +1169,8 @@ export default defineComponent({
             turnId: row.turnId,
             // 历史回显只出文件卡片，不自动预览（不抓用户当前看到的面板）
             artifacts: row.artifacts,
+            // 统计条直接读消息行的 traceSummary 列（不必为每个气泡再请求一次）
+            usage: row.traceSummary,
           };
           if (row.status === 'RUNNING') {
             // 刷新撞上执行中：接回实时流续渲染（Redis 频道不回放，丢的只是刷新前帧）
@@ -1595,6 +1671,38 @@ export default defineComponent({
       }
     }
 
+    /**
+     * 工具执行结果（tool.result.completed）：按 toolCallId 命中段回填耗时/状态/结果摘要。
+     *
+     * 命不中就直接丢：那一行可能根本没开过工具段（被自愈吞掉的步、或 started 帧丢了），
+     * 硬造一行会和回放里 tool_calls 折出的工具行重影。行数永远以
+     * tool.started/tool.completed 为准，结果帧只负责给已有行填字段。
+     */
+    function finishToolResult(msg: ChatMsg, frame: api.HarnessFrame) {
+      const id = frame.toolCallId;
+      if (!id) return;
+      const hit = (msg.segments || []).find(
+        (s) => s.kind === 'tool' && s.id === id,
+      );
+      if (!hit || hit.kind !== 'tool') return;
+      hit.durationMs = frame.durationMs;
+      hit.state = frame.state;
+      hit.resultPreview = frame.resultPreview || '';
+      hit.done = true;
+    }
+
+    /** 模型调用收口（model.completed）：帧里带的是累计快照，就地更新统计条 */
+    function bumpUsage(msg: ChatMsg, frame: api.HarnessFrame) {
+      const usage = frame.usage;
+      if (!usage) return;
+      msg.usage = {
+        ...msg.usage,
+        inputTokens: usage.inputTokens ?? msg.usage?.inputTokens ?? 0,
+        modelCalls: usage.modelCalls ?? msg.usage?.modelCalls ?? 0,
+        outputTokens: usage.outputTokens ?? msg.usage?.outputTokens ?? 0,
+      };
+    }
+
     /** 闸门纠正提醒（turn.nudge）：时间线上加一行系统提醒（仅实时流，刷新不回放） */
     function pushNudge(msg: ChatMsg, frame: api.HarnessFrame) {
       if (!msg.segments) msg.segments = [];
@@ -1704,6 +1812,11 @@ export default defineComponent({
       // 终态帧到了就是收尾完成，解锁发送口（宽限期定时器由 closeTurnStream 收掉）
       if (terminal) target.stopping = false;
       switch (frame.type) {
+        // 以下三类是执行链路（span 溯源）增量帧：全都可选，后端没发也不影响原有观感
+        case 'model.completed': {
+          bumpUsage(target, frame);
+          break;
+        }
         case 'text.delta': {
           appendText(target, frame.content || '');
           break;
@@ -1724,6 +1837,11 @@ export default defineComponent({
             frame.toolCallId,
             frame.purpose,
           );
+          break;
+        }
+        // 工具执行结果：只回填已有工具行的耗时/状态/摘要，不新开行
+        case 'tool.result.completed': {
+          finishToolResult(target, frame);
           break;
         }
         case 'turn.artifacts': {
@@ -1778,6 +1896,11 @@ export default defineComponent({
           // 自主性闸门压掉收尾、把它推回去继续干活：实时帧不落库也不回放，
           // 刷新后看到的是被推之后多干出来的那些工具行
           pushNudge(target, frame);
+          break;
+        }
+        case 'turn.usage': {
+          // 本轮收尾前的定稿汇总（含工具失败数/分段耗时/检索命中），覆盖累计快照
+          if (frame.summary) target.usage = frame.summary;
           break;
         }
         default:
@@ -2055,6 +2178,21 @@ export default defineComponent({
       previewModal.open = false;
     }
 
+    /**
+     * 打开某一轮的执行链路弹窗。
+     *
+     * 没 turnId 的行只可能出现在发送失败后的本地气泡里（服务端还没建轮），
+     * 那种行没任何链路可查，提示一句而不是弹一个空面板。
+     */
+    function openTrace(msg: ChatMsg) {
+      if (!msg.turnId) {
+        message.info('本轮尚未开始执行，没有链路可看');
+        return;
+      }
+      traceModal.turnId = msg.turnId;
+      traceModal.open = true;
+    }
+
     /** 下载名补后缀：name 缺扩展名时取 path 末段的真实后缀兜底（历史输出物常见） */
     function resolveDownloadName(name: string, path: string): string {
       const dot = name.lastIndexOf('.');
@@ -2220,6 +2358,11 @@ export default defineComponent({
       toolArgsView,
       thinkingHint,
       nudgeHint,
+      fmtTraceMs,
+      traceSummaryHint,
+      toolFailed,
+      openTrace,
+      traceModal,
       handleSend,
       interruptTurn,
       queuedQuestions,
@@ -2428,6 +2571,10 @@ export default defineComponent({
               >
                 <summary class="hermes-seg-summary">
                   <LoadingOutlined v-if="!seg.done && msg.running" spin />
+                  <ExclamationCircleOutlined
+                    v-else-if="toolFailed(seg)"
+                    class="hermes-seg-bad"
+                  />
                   <CheckCircleOutlined v-else class="hermes-seg-done" />
                   <span class="hermes-call-title" :title="seg.tool">{{
                     toolLabel(seg)
@@ -2435,10 +2582,25 @@ export default defineComponent({
                   <span v-if="seg.tool" class="hermes-call-kind">{{
                     seg.tool
                   }}</span>
+                  <!-- 耗时/状态小标签：来自 span 溯源的结果帧，采集上线前的老轮次没这些字段 -->
+                  <span v-if="seg.durationMs" class="hermes-call-ms">{{
+                    fmtTraceMs(seg.durationMs)
+                  }}</span>
+                  <a-tag
+                    v-if="seg.state && seg.state !== 'success'"
+                    :color="seg.state === 'error' ? 'red' : 'orange'"
+                    class="hermes-call-state"
+                  >
+                    {{ seg.state }}
+                  </a-tag>
                 </summary>
                 <pre v-if="toolArgsView(seg)" class="hermes-seg-body">{{
                   toolArgsView(seg)
                 }}</pre>
+                <template v-if="seg.resultPreview">
+                  <div class="hermes-seg-sub">执行结果（摘要）</div>
+                  <pre class="hermes-seg-body">{{ seg.resultPreview }}</pre>
+                </template>
               </details>
 
               <!-- 闸门提醒：系统不让它提前收尾，已把它推回去继续清单里的下一项 -->
@@ -2572,6 +2734,22 @@ export default defineComponent({
                   <template #icon><CloudDownloadOutlined /></template>
                 </a-button>
               </div>
+            </div>
+            <!-- 本轮执行链路统计条：实时流靠 model.completed/turn.usage 帧累计，历史行取 traceSummary 列；
+                 老轮次（本次采集上线之前）没计数，hint 返回空串整块不渲染 -->
+            <div v-if="traceSummaryHint(msg.usage)" class="hermes-trace-bar">
+              <ApartmentOutlined class="hermes-trace-icon" />
+              <span class="hermes-trace-text">{{
+                traceSummaryHint(msg.usage)
+              }}</span>
+              <a-button
+                type="link"
+                size="small"
+                class="hermes-trace-btn"
+                @click="openTrace(msg)"
+              >
+                查看链路
+              </a-button>
             </div>
           </div>
           <!-- 用户气泡：原样文本（用户输入不做 md 渲染，保留换行即可）+ 附件小标签 -->
@@ -3213,6 +3391,12 @@ export default defineComponent({
       :name="previewModal.name"
       :path="previewModal.path"
       :size="previewModal.size"
+    />
+
+    <!-- 执行链路弹窗（span 明细，点开才拉 /trace，样式随组件自身 scoped） -->
+    <ExecutionTraceModal
+      v-model:open="traceModal.open"
+      :turn-id="traceModal.turnId"
     />
   </div>
 </template>
@@ -4720,6 +4904,67 @@ export default defineComponent({
 
   .hermes-seg-done {
     color: #16a34a;
+  }
+
+  // 工具执行失败（state=error/denied/interrupted）：与“已完成”绿勾区分，一行红字就能定位哪步挂
+  .hermes-seg-bad {
+    color: #cf1322;
+  }
+
+  // 折叠里的分区小标题（执行结果摘要）：和上方入参块拉开层次
+  .hermes-seg-sub {
+    margin: 0 10px;
+    font-size: 11px;
+    color: var(--text-color-3, #8a9099);
+  }
+
+  // 工具行耗时：弱化的等宽读数，不抢标题的视觉主体
+  .hermes-call-ms {
+    flex: none;
+    font-family: monospace;
+    font-size: 11px;
+    opacity: 0.8;
+  }
+
+  .hermes-call-state {
+    flex: none;
+    margin-inline-end: 0;
+    font-size: 11px;
+    line-height: 18px;
+  }
+
+  // 气泡末尾的链路统计条：一行弱背景，点开才是完整 span 时间线
+  .hermes-trace-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    margin-top: 2px;
+    padding: 4px 8px;
+    border: 1px solid var(--border-color, #eef0f3);
+    border-radius: 8px;
+    background: var(--ac-bg-1, #fafbfc);
+    font-size: 11px;
+    color: var(--text-color-3, #8a9099);
+
+    .hermes-trace-icon {
+      flex: none;
+      color: #7c3aed;
+    }
+
+    .hermes-trace-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .hermes-trace-btn {
+      flex: none;
+      margin-left: auto;
+      padding: 0 2px;
+      font-size: 11px;
+    }
   }
 
   .hermes-msg-error {

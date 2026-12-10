@@ -57,6 +57,113 @@ export interface ToolCallTrace {
   purpose?: string;
 }
 
+/**
+ * 执行链路单个 span（tb_harness_trace_step 的一行，字段口径见后端 harness_trace._dto_from）
+ *
+ * kind 三类：AGENT（一次 reply 的根）← MODEL（一次 LLM 调用）← TOOL（一次工具执行）。
+ * 字段按 kind 取舍：arguments/resultText/state/sources 只有 TOOL 有，thinking/tokens 只有
+ * MODEL 有，所以除了排序与树结构用的几列，其余都当可空读。
+ */
+export interface TraceStep {
+  /** 轮内到达序：排序与回放的唯一依据（同毫秒事件靠它定序） */
+  seq: number;
+  spanId: string;
+  parentSpanId?: null | string;
+  kind: 'AGENT' | 'MODEL' | 'TOOL';
+  /** 参与者归属（编排一轮多 Agent：leader_x/member_x_i/executor_x…） */
+  agent?: null | string;
+  replyId?: null | string;
+  /** 该回复内第几轮 ReAct */
+  iteration?: number;
+  tool?: null | string;
+  modelName?: null | string;
+  arguments?: null | string;
+  thinking?: null | string;
+  resultText?: null | string;
+  /** 仅 TOOL：success/error/interrupted/denied */
+  state?: null | string;
+  sources?: TraceSource[];
+  /** 结果超 4000 字符被裁（完整内容回沙箱/知识库看） */
+  truncated?: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheInputTokens?: number;
+  durationMs?: number;
+  startedAt?: null | string;
+  finishedAt?: null | string;
+  error?: null | string;
+}
+
+/** kb_search 命中来源（落库时故意丢掉正文，只留「引用了哪篇第几页、相似度多少」） */
+export interface TraceSource {
+  kb?: string;
+  kb_id?: string;
+  doc?: string;
+  doc_id?: string;
+  chunk_id?: string;
+  chunk_index?: number;
+  chunk_type?: string;
+  title_path?: string;
+  page_num?: number;
+  score?: number;
+  recall?: string;
+  graph_entity?: string;
+}
+
+/** 轮级汇总（tb_harness_message.traceSummary / turn.usage 帧的 summary 同一形状） */
+export interface TraceSummary {
+  durationMs: number;
+  modelCalls: number;
+  toolCalls: number;
+  toolFailures: number;
+  /** 分段耗时：一轮慢在模型还是慢在工具，看这两个数就能分掉一半问题 */
+  modelMs?: number;
+  toolMs?: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheInputTokens?: number;
+  /** provider 没上报 token（不是真的 0）：统计条显示「未上报」避免被读成免费 */
+  tokensUnknown?: boolean;
+  /** 单轮 span 超上限（3000 行）只累汇总不落明细 */
+  stepsCapped?: boolean;
+  agents?: TraceAgentStat[];
+  tools?: Record<string, TraceToolStat>;
+  retrieval?: TraceRetrievalStat;
+  artifacts?: number;
+  status?: string;
+}
+
+export interface TraceAgentStat {
+  name: string;
+  modelCalls: number;
+  toolCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  durationMs: number;
+}
+
+export interface TraceToolStat {
+  calls: number;
+  failures: number;
+  avgMs: number;
+  maxMs: number;
+}
+
+export interface TraceRetrievalStat {
+  calls: number;
+  hits: number;
+  graphHits: number;
+  kbs?: { id: string; name?: null | string }[];
+}
+
+/** 一轮的执行链路（接口 /api/harness/chat/{turnId}/trace 的 data） */
+export interface HarnessTraceRep {
+  turnId: string;
+  sessionId: number;
+  summary: TraceSummary;
+  steps: TraceStep[];
+}
+
 /** 附件引用（文件已上传到沙箱工作区，发送时随消息带上，worker 注入路径提示给模型） */
 export interface HarnessAttachment {
   /** 文件名 */
@@ -95,6 +202,8 @@ export interface HarnessMessage {
   attachments?: HarnessAttachment[];
   /** 本轮最终输出物引用（ASSISTANT 行才有；present_output 登记，文件卡片/自动预览用） */
   artifacts?: HarnessArtifact[];
+  /** 本轮执行链路汇总（ASSISTANT 行才有；气泡上的统计条据此渲染，不必二次请求） */
+  traceSummary?: TraceSummary;
   createTime: string;
 }
 
@@ -123,16 +232,19 @@ export interface PendingQuestion {
 /** SSE 协议帧（data: {json}；type 与 worker 侧 publish 的口径一致） */
 export interface HarnessFrame {
   type:
-    | 'thinking.delta'
+    | 'model.completed'
     | 'text.delta'
+    | 'thinking.delta'
     | 'tool.completed'
+    | 'tool.result.completed'
     | 'tool.started'
     | 'turn.artifacts'
     | 'turn.completed'
     | 'turn.failed'
     | 'turn.interrupted'
     | 'turn.nudge'
-    | 'turn.started';
+    | 'turn.started'
+    | 'turn.usage';
   turnId: string;
   ts?: number;
   /** text.delta / thinking.delta / turn.completed 的正文 */
@@ -160,6 +272,30 @@ export interface HarnessFrame {
   nudge?: number;
   maxNudges?: number;
   unfinished?: number;
+  // ---------- 执行链路（span 溯源）三类帧 ----------
+  /** model.completed / tool.result.completed 的 span 标识 */
+  spanId?: string;
+  replyId?: string;
+  /** 该步归属的参与者名（编排一轮多 Agent 才看得出是谁干的） */
+  agent?: string;
+  /** model.completed：该回复内第几轮 ReAct */
+  iteration?: number;
+  modelName?: string;
+  /** model.completed 的单步 token 与耗时 */
+  inputTokens?: number;
+  outputTokens?: number;
+  durationMs?: number;
+  /** model.completed 带的累计快照（顶部统计条原地更新，不必等 turn.usage） */
+  usage?: Pick<TraceSummary, 'inputTokens' | 'modelCalls' | 'outputTokens'>;
+  /** tool.result.completed 的执行结果状态与摘要（结果只发整段摘要，不逐字推） */
+  state?: string;
+  resultPreview?: string;
+  truncated?: boolean;
+  sourceCount?: number;
+  /** 命中 ≤20 条时内联来源（更多只给个数，明细走链路接口） */
+  sources?: TraceSource[];
+  /** turn.usage 的定稿汇总 */
+  summary?: TraceSummary;
 }
 
 // ==================== API 接口（harness 深度探索） ====================
@@ -249,6 +385,15 @@ export function HarnessOrchAgents() {
   return defHttp.get<{ items: HarnessOrchAgent[]; total: number }>(
     '/api/harness/orch-agents',
   );
+}
+
+/**
+ * 一轮的执行链路明细（span 列表 + 轮级汇总）。
+ * 归属沿用会话 owner：别人的 turnId 取不到（后端返回错误码），前端不用特判。
+ * 老会话（本次改造之前跑完的轮次）没有 span 原料，steps 为空数组。
+ */
+export function HarnessTrace(turnId: string) {
+  return defHttp.get<HarnessTraceRep>(`/api/harness/chat/${turnId}/trace`);
 }
 
 /** 请求中断本轮（worker 在事件间隙检查退出，终态帧由服务端下发） */

@@ -63,8 +63,9 @@ class HarnessMessage(Base):
     content: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="消息正文")
     thinking: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="思考流全文")
     # 工具调用轨迹 [{tool, toolCallId, arguments, purpose}]（purpose 是模型在入参
-    # 里写给用户看的用途一句话，前端当工具行标题；result 的裁剪口径同工作流
-    # hide_tool_call_results）
+    # 里写给用户看的用途一句话，前端当工具行标题）。**只有入参，没有结果**：本次
+    # 调用到底返回了什么、跑了多久、是哪个编排成员干的，全在 tb_harness_trace_step
+    # 的 TOOL span 行上（本列自 M1 起就是这个口径，早先注释里写的 result 从未落过库）
     tool_calls: Mapped[Optional[list]] = mapped_column(JSON, nullable=True, comment="工具调用轨迹")
     status: Mapped[str] = mapped_column(String(16), nullable=False, default=TURN_RUNNING,
                                         comment="轮次状态 RUNNING/INTERRUPTING/COMPLETED/FAILED/INTERRUPTED")
@@ -87,4 +88,73 @@ class HarnessMessage(Base):
     # AgentState 键 agent_id=f"orch_{mode}_{config_id}"，避免不同配置同会话串味。
     orch_config_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
                                                 comment="编排配置 id（深度探索为 0）")
+    # 本轮链路汇总（span 明细在 tb_harness_trace_step，这里只放轮级聚合：耗时/调用
+    # 次数/token/工具与成员维度）。worker 在 reply_stream 收尾的 finally 里独立回写，
+    # 不经 finish_turn——失败与被中断的半截轮次也要有汇总可看。
+    trace_summary: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True,
+                                                          comment="本轮执行链路汇总")
+    create_time: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now())
+
+
+# span 类型（tb_harness_trace_step.kind）：一次回复的根 / 一次 LLM 调用 / 一次工具执行
+KIND_AGENT = "AGENT"
+KIND_MODEL = "MODEL"
+KIND_TOOL = "TOOL"
+
+
+class HarnessTraceStep(Base):
+    """深度探索-执行链路 span 明细表（一行一个 span，轮内按 seq 排序成树）。
+
+    为什么要明细表而不是往消息行塞一棵 JSON 树：溯源的第二用途是聚合统计——哪个
+    工具最慢、失败率多高、哪类轮次 token 成本最大，这些都要 SQL _group by_；JSON
+    列只能整读，撑不起事后归因。范式对齐 tb_workflow_node_execution。
+
+    写入方只有 arq worker（harness_trace.persist_turn_trace），读口只有 API 进程；
+    与 tb_harness_message 同源同生命周期（删会话连带删 span）。
+    """
+    __tablename__ = "tb_harness_trace_step"
+    __table_args__ = (
+        Index("uk_hts_span", "turn_id", "span_id", unique=True),
+        Index("idx_hts_tool", "tool_name", "create_time"),
+        Index("idx_hts_session", "session_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    turn_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="轮次 UUID")
+    session_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="会话 id（清理用冗余）")
+    # 轮内到达序：回放时序与列表排序的唯一依据（同毫秒的事件靠它定序，不能按时间戳排）
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="轮内到达序")
+    # span 标识：TOOL 用 agentscope 的 tool_call_id，MODEL 用 m{seq}，AGENT 用 a{reply_id 前缀}
+    span_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="span 标识")
+    parent_span_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True,
+                                                          comment="父 span（AGENT 为根，NULL）")
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, comment="AGENT/MODEL/TOOL")
+    # 参与者归属：编排流水线（团队/目标/SOP）一轮里多个 Agent，靠 ReplyStartEvent 的
+    # name 把 reply_id 映射到成员，否则轨迹全糊成一团、分不清哪步是谁干的
+    agent_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, comment="参与者名")
+    reply_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, comment="回复 id")
+    iteration: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                           comment="该回复内第几轮 ReAct（TOOL 继承所属 MODEL）")
+    tool_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, comment="工具名（TOOL）")
+    model_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, comment="模型名（MODEL）")
+    arguments: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="工具入参全文")
+    # 仅 MODEL：这次调用期间的思考增量。整段全文另在 message.thinking，这里按步拆一份，
+    # 为的是能把「第 N 步想了什么 → 调了哪个工具」对上（整段是还原不出这个的）
+    thinking: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="该步思考增量")
+    result_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="工具结果（裁剪后）")
+    result_state: Mapped[Optional[str]] = mapped_column(String(16), nullable=True,
+                                                        comment="success/error/interrupted/denied")
+    # 仅 kb_search：精简命中列表（不含 content，防 JSON 列膨胀）。检索溯源指的就是这份
+    # 「这段回答引用了哪个库哪篇文档哪条切片、相似度多少」
+    sources: Mapped[Optional[list]] = mapped_column(JSON, nullable=True, comment="检索命中来源")
+    truncated: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                          comment="结果文本是否被裁剪 0-否 1-是")
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cache_input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                            comment="耗时（MODEL 全程，TOOL 只算执行段）")
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="该步失败原因")
     create_time: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.now())
