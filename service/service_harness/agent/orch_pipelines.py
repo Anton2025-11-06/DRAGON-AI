@@ -23,13 +23,41 @@ from typing import Any, Optional
 
 DEFAULT_MAX_ITERS = 200
 
+# 保存编排时给空名角色填的英文占位（orch_team_service._ensure_named /
+# orch_goal_service._build_snapshots）：它们不是用户起的名字，展示时不算自定义名
+PLACEHOLDER_ROLES = ("leader", "member_", "executor", "verifier")
+
+
+def _is_placeholder(name: str) -> bool:
+    """快照 name 是不是保存时自动填的英文占位（leader / member_0 / executor_3…）。
+
+    只认「完全等于」或「前缀后面紧跟数字/下划线」：直接 startswith 会把
+    "leader 调度中枢" 这类用户真起的名字一起判成没起名。
+    """
+    for role in PLACEHOLDER_ROLES:
+        if name == role:
+            return True
+        if name.startswith(role) and (name[len(role)] == "_" or name[len(role)].isdigit()):
+            return True
+    return False
+
+
+def _role_label(snapshot: dict, fallback: str) -> str:
+    """角色快照 → 给用户看的名字（没起名时用中文角色名兜底，不把占位符丢回界面）。"""
+    name = str((snapshot or {}).get("name") or "").strip()
+    if not name or _is_placeholder(name):
+        return fallback
+    return name[:64]
+
 
 def plan(mode: str, cfg: dict, session_id: int) -> dict:
     """把 runtime_config 拓扑快照拆成参与者清单 + 流水线接线（纯计算，无 IO）。
 
     返回 {participants:[...], pipeline:{...}, primary_id:str}；participants 每项：
-      id / agent_id_key / session_key / state_group(可空) / agent_name /
+      id / agent_id_key / session_key / state_group(可空) / agent_name / label /
       system_prompt / mounts / description / subject / max_attempts。
+    ``agent_name`` 是 agentscope 侧的参与者标识（带配置 id，保证唯一），``label``
+    才是执行链路面板上显示的那个名字。
     """
     cid = int(cfg.get("config_id") or 0)
     sid = str(session_id)
@@ -44,11 +72,12 @@ def plan(mode: str, cfg: dict, session_id: int) -> dict:
 
 def _participant(*, id_: str, agent_id_key: str, session_key: str, agent_name: str,
                  snapshot: dict, state_group: Optional[str] = None,
-                 description: str = "", subject: str = "", max_attempts: int = 3) -> dict:
+                 description: str = "", subject: str = "", max_attempts: int = 3,
+                 label: str = "") -> dict:
     snapshot = snapshot or {}
     return {
         "id": id_, "agent_id_key": agent_id_key, "session_key": session_key,
-        "state_group": state_group, "agent_name": agent_name,
+        "state_group": state_group, "agent_name": agent_name, "label": label,
         "system_prompt": snapshot.get("system_prompt"),
         "mounts": snapshot.get("mounts") or {},
         # 角色自带挂载（编排创建人配）：worker 侧免调用方权限过滤
@@ -63,7 +92,7 @@ def _plan_team(cid: int, sid: str, cfg: dict) -> dict:
     members = cfg.get("members") or []
     leader = _participant(id_="leader", agent_id_key=f"orch_team_{cid}_leader",
                           session_key=sid, agent_name=f"leader_{cid}",
-                          snapshot=leader_snap)
+                          snapshot=leader_snap, label=_role_label(leader_snap, "队长"))
     participants = [leader]
     member_ids = []
     for m in members:
@@ -74,7 +103,8 @@ def _plan_team(cid: int, sid: str, cfg: dict) -> dict:
             id_=mid, agent_id_key=f"orch_team_{cid}_member",
             # 子 Agent 各按 主session_id:index 独立一份 state（并发不能共用）
             session_key=f"{sid}:{index}", agent_name=f"member_{cid}_{index}",
-            snapshot=m, description=m.get("description") or ""))
+            snapshot=m, description=m.get("description") or "",
+            label=_role_label(m, f"成员{index + 1}")))
     return {"participants": participants, "primary_id": "leader",
             "pipeline": {"kind": "team", "leader_id": "leader", "member_ids": member_ids,
                          "reset_members": bool(cfg.get("reset_members", True))}}
@@ -82,12 +112,16 @@ def _plan_team(cid: int, sid: str, cfg: dict) -> dict:
 
 def _plan_goal(cid: int, sid: str, cfg: dict) -> dict:
     # executor 与 verifier 共用一份 state（同 agent_id_key/session_key/state_group）
+    executor_snap = cfg.get("executor") or {}
+    verifier_snap = cfg.get("verifier") or {}
     executor = _participant(id_="executor", agent_id_key=f"orch_goal_{cid}",
                             session_key=sid, agent_name=f"executor_{cid}",
-                            snapshot=cfg.get("executor") or {}, state_group="shared")
+                            snapshot=executor_snap, state_group="shared",
+                            label=_role_label(executor_snap, "执行者"))
     verifier = _participant(id_="verifier", agent_id_key=f"orch_goal_{cid}",
                             session_key=sid, agent_name=f"verifier_{cid}",
-                            snapshot=cfg.get("verifier") or {}, state_group="shared")
+                            snapshot=verifier_snap, state_group="shared",
+                            label=_role_label(verifier_snap, "检查者"))
     return {"participants": [executor, verifier], "primary_id": "executor",
             "pipeline": {"kind": "goal", "executor_id": "executor", "verifier_id": "verifier",
                          "max_iters": int(cfg.get("max_iters") or 10),
@@ -100,18 +134,22 @@ def _plan_sop(cid: int, sid: str, cfg: dict) -> dict:
     steps = []
     for i, step in enumerate(cfg.get("steps") or []):
         exec_id, ver_id = f"step{i}:exec", f"step{i}:ver"
+        exec_snap = step.get("executor") or {}
         participants.append(_participant(
             id_=exec_id, agent_id_key=f"orch_sop_{cid}", session_key=sid,
-            agent_name=f"sop{cid}_step{i}_exec", snapshot=step.get("executor") or {},
+            agent_name=f"sop{cid}_step{i}_exec", snapshot=exec_snap,
             state_group="shared", subject=step.get("subject") or f"step{i}",
             description=step.get("description") or "",
-            max_attempts=int(step.get("max_attempts") or 3)))
+            max_attempts=int(step.get("max_attempts") or 3),
+            label=_role_label(exec_snap, f"节点{i + 1}执行者")))
         ver = None
         if step.get("verifier"):
+            ver_snap = step["verifier"]
             participants.append(_participant(
                 id_=ver_id, agent_id_key=f"orch_sop_{cid}", session_key=sid,
-                agent_name=f"sop{cid}_step{i}_ver", snapshot=step["verifier"],
-                state_group="shared"))
+                agent_name=f"sop{cid}_step{i}_ver", snapshot=ver_snap,
+                state_group="shared",
+                label=_role_label(ver_snap, f"节点{i + 1}检查者")))
             ver = ver_id
         steps.append({"subject": step.get("subject") or f"step{i}",
                       "description": step.get("description") or "",

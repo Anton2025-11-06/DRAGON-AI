@@ -132,10 +132,18 @@ class HarnessTraceStep(Base):
     # 参与者归属：编排流水线（团队/目标/SOP）一轮里多个 Agent，靠 ReplyStartEvent 的
     # name 把 reply_id 映射到成员，否则轨迹全糊成一团、分不清哪步是谁干的
     agent_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, comment="参与者名")
+    # 展示名：编排配置里给这个成员/智能体起的自定义名（tb_orch_agent.name / 角色快照 name）。
+    # 不覆盖 agent_name——内部名是 Redis 状态键与聚合口径的依据，同名成员还得靠它区分开
+    agent_label: Mapped[Optional[str]] = mapped_column(String(128), nullable=True,
+                                                       comment="参与者展示名")
     reply_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, comment="回复 id")
     iteration: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
                                            comment="该回复内第几轮 ReAct（TOOL 继承所属 MODEL）")
     tool_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, comment="工具名（TOOL）")
+    # 工具展示名：模型在入参里写的 purpose（给用户读的那句话），缺了回落技术名。
+    # 比 agent_label 宽：装的是整句用途（purpose 侧上限 200），跟它对齐才不会截掉后半句
+    tool_label: Mapped[Optional[str]] = mapped_column(String(256), nullable=True,
+                                                      comment="工具展示名（模型写的 purpose）")
     model_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, comment="模型名（MODEL）")
     arguments: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="工具入参全文")
     # 仅 MODEL：这次调用期间的思考增量。整段全文另在 message.thinking，这里按步拆一份，

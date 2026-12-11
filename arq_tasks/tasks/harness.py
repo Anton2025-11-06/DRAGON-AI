@@ -578,7 +578,8 @@ def _compose_user_message(message: str, attachments: list) -> str:
 async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                         model, workspace, mounted, *,
                         agent_id: str = None, system_prompt: str = None,
-                        agent_name: str = None, max_iters: int = 500) -> dict:
+                        agent_name: str = None, agent_label: str = None,
+                        max_iters: int = 500) -> dict:
     """恢复 state → 组装 Agent → 跑一轮 reply_stream，返回累积结果。
 
     返回 dict：{status, content, thinking, tool_calls, error}——终态判定在
@@ -588,7 +589,9 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
     编排参数（缺省即深度探索原口径，行为不变）：
     - agent_id：RedisStorage 的 agent 级键。缺省 harness_agent；编排单智能体传
       f"orch_single_{config_id}"（不同配置在同一会话里 state 键隔离、不串味）；
-    - system_prompt / agent_name / max_iters：透传参数化 build_agent。
+    - system_prompt / agent_name / max_iters：透传参数化 build_agent；
+    - agent_label：只给链路面板看的展示名（智能体自定义名）。``agent_name`` 是
+      agentscope 的参与者标识与 Redis 键，不能拿展示名替，两者各存一列。
     """
     # 事件转换与累积都在 worker 完成（harness_pubsub 保持纯通道，不 import
     # agentscope——API 进程不装 agentscope 也能起服务）
@@ -603,7 +606,7 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
     from agentscope.app.storage import RedisStorage, SessionConfig
 
     from service.service_harness.agent.harness_agent import (
-        AGENT_ID, AGENT_NAME, build_agent,
+        AGENT_ID, AGENT_LABEL, AGENT_NAME, build_agent,
     )
     from service.service_harness.agent.tools.purpose import extract_purpose
     from service.service_harness.agent.workspace_factory import workspace_id_of
@@ -611,6 +614,8 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
 
     agent_id = agent_id or AGENT_ID
     agent_name = agent_name or AGENT_NAME
+    # 深度探索没有编排配置可取名（single 由调用方传 agent_label），用模块级中文名兜底
+    agent_label = agent_label or (AGENT_LABEL if agent_name == AGENT_NAME else None)
 
     user_id = int(snapshot["userId"])
     session_id = int(snapshot["sessionId"])
@@ -638,7 +643,8 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
     interrupted = False
     # 执行链路采集（span 明细 + 轮级汇总）：与事件消费同一处喂，不管本轮是完成、
     # 报错还是被点停止，finally 里都能把已经走过的那半截链路落库
-    collector = TraceCollector(turn_id, session_id, agent_name)
+    collector = TraceCollector(turn_id, session_id, agent_name,
+                               default_agent_label=agent_label)
     trace_summary: dict | None = None
 
     async with RedisStorage(**storage_opts) as storage:
@@ -704,8 +710,12 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                     elif isinstance(evt, ToolCallEndEvent):
                         name, arg_chunks = calls.pop(evt.tool_call_id, ("", []))
                         arguments = "".join(arg_chunks)
+                        # 工具入参里的 purpose（模型每轮被提示词要求填写）就是这次
+                        # 调用给用户看的一句话说明；发帧与落库同一个口径，回放才不
+                        # 会跟实时流对不上。取不到时前端按入参派生标签兜住。
+                        purpose = extract_purpose(name, arguments)
                         collector.on_tool_call_end(evt.reply_id, evt.tool_call_id,
-                                                   arguments)
+                                                   arguments, purpose=purpose)
                         if name == "present_output":
                             # 收尾登记：不进 tool_calls_trace、不发 tool.completed，改按
                             # path 去重合并进 artifacts，发累积快照帧（前端整表替换）
@@ -718,10 +728,6 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                                 await _publish(turn_id, EVT_TURN_ARTIFACTS,
                                                {"artifacts": artifacts})
                             continue
-                        # 工具入参里的 purpose（模型每轮被提示词要求填写）就是这次
-                        # 调用给用户看的一句话说明；发帧与落库同一个口径，回放才不
-                        # 会跟实时流对不上。取不到时前端按入参派生标签兜住。
-                        purpose = extract_purpose(name, arguments)
                         trace = {"tool": name, "toolCallId": evt.tool_call_id,
                                  "arguments": arguments}
                         if purpose:
@@ -953,6 +959,8 @@ async def run_harness_turn(ctx: dict, turn_id: str, login_user: dict) -> None:
                     "agent_id": f"orch_single_{config_id}",
                     "system_prompt": cfg.get("system_prompt"),
                     "agent_name": cfg.get("agent_name"),
+                    # 链路面板显示智能体自定义名，不显示 orch_agent_1
+                    "agent_label": cfg.get("agent_label"),
                 }
 
             model, _model_name = await build_model(model_id)

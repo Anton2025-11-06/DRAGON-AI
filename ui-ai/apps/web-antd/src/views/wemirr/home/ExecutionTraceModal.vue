@@ -54,7 +54,7 @@ const bodyStyle: CSSProperties = {
   padding: '12px 16px 16px',
 };
 
-/** AGENT/MODEL/TOOL 三类的中文名（工具名保留技术原名：这是排障面板，Edit 比「编辑」好搜） */
+/** AGENT/MODEL/TOOL 三类的中文名（行尾另给一个技术原名小标签，排障时能搜到 Bash） */
 const KIND_LABELS: Record<string, string> = {
   AGENT: '参与者',
   MODEL: '模型调用',
@@ -95,13 +95,27 @@ function isFailed(step: api.TraceStep): boolean {
   return step.kind === 'TOOL' && !!state && state !== 'success';
 }
 
-/** 一行标题：AGENT 报参与者名，MODEL 报第几轮，TOOL 报工具名 */
+/** 参与者展示名：编排配置里的自定义名优先，老行回落内部名（leader_3 这种） */
+function agentText(step: api.TraceStep): string {
+  return step.agentLabel || step.agent || '';
+}
+
+/** 一行标题：AGENT 报参与者名，MODEL 报第几轮，TOOL 报模型写的用途 */
 function stepTitle(step: api.TraceStep): string {
-  if (step.kind === 'TOOL') return step.tool || '调用工具';
+  if (step.kind === 'TOOL') return step.toolLabel || step.tool || '调用工具';
   if (step.kind === 'MODEL') {
     return `模型调用${step.iteration ? ` · 第 ${step.iteration} 轮` : ''}`;
   }
-  return step.agent || '智能体回复';
+  return agentText(step) || '智能体回复';
+}
+
+/**
+ * 展示名接管标题后，被替掉的那个技术原名放到行尾小标签——这仍是排障面板，
+ * 「刚那条到底是 Bash 还是 Read」得一眼看得到，不能只藏在展开层里。
+ */
+function techName(step: api.TraceStep): string {
+  if (step.kind === 'TOOL') return step.toolLabel ? step.tool || '' : '';
+  return step.kind === 'AGENT' && step.agentLabel ? step.agent || '' : '';
 }
 
 /**
@@ -358,10 +372,18 @@ watch(
                 {{ row.step.state }}
               </a-tag>
               <span
-                v-if="row.step.agent && row.step.kind !== 'AGENT'"
+                v-if="agentText(row.step) && row.step.kind !== 'AGENT'"
                 class="trc-row-agent"
+                :title="`参与者：${row.step.agent || '—'}`"
               >
-                {{ row.step.agent }}
+                {{ agentText(row.step) }}
+              </span>
+              <span
+                v-if="techName(row.step)"
+                class="trc-row-tech"
+                title="技术原名（发帧/落库用的标识，排障拿它检索）"
+              >
+                {{ techName(row.step) }}
               </span>
               <span
                 v-if="(row.step.sources?.length ?? 0) > 0"
@@ -611,9 +633,15 @@ watch(
     }
 
     .trc-row-kind,
-    .trc-row-agent {
+    .trc-row-agent,
+    .trc-row-tech {
       font-size: 11px;
       color: var(--text-color-3, #8a9099);
+    }
+
+    // 技术原名给等宽小字：与左边的中文展示名一眼分得开，不会误认成同一个字段
+    .trc-row-tech {
+      font-family: monospace;
     }
 
     .trc-row-tag {

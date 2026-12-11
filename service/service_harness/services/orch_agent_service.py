@@ -226,7 +226,8 @@ class OrchAgentService:
     async def runtime_config(config_id: int) -> Optional[dict]:
         """worker 运行时读取（不做鉴权，鉴权已在投递前的 ensure_runnable 卡过）。
 
-        返回参数化 build_agent 需要的：mounts（含 modelId）、system_prompt、agent_name。
+        返回参数化 build_agent 需要的：mounts（含 modelId）、system_prompt、agent_name；
+        另带 agent_label（用户在页面上起的智能体名，只给执行链路面板显示用）。
         软删/不存在返回 None（worker 据此报「配置不存在」）。
         """
         row = await OrchAgentService.get_row(config_id)
@@ -236,5 +237,7 @@ class OrchAgentService:
             "mounts": row.mounts or {},
             "system_prompt": row.system_prompt,
             "agent_name": f"orch_agent_{row.id}",
+            # 展示名与内部名分两列：agent_name 是 agentscope 的参与者标识，不能拿来给用户看
+            "agent_label": str(row.name or "").strip() or None,
             "status": row.status,
         }

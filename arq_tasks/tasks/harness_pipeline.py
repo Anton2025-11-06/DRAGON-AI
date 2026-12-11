@@ -92,7 +92,11 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
     interrupted = False
     # 执行链路采集：编排一轮里多个成员共用一个 collector，归属靠 ReplyStartEvent.name
     # 分拆（leader_x / member_x_i / executor_x…），兜底名只在真没收到过该事件时用
-    collector = TraceCollector(turn_id, session_id, f"{mode}_pipeline")
+    # agent_labels：那些内部名 → 配置里的角色名，面板才显示“产品经理”而不是 member_5_2
+    collector = TraceCollector(turn_id, session_id, f"{mode}_pipeline",
+                              agent_labels={p["agent_name"]: p["label"]
+                                            for p in participants
+                                            if p.get("agent_name") and p.get("label")})
     trace_summary: dict | None = None
 
     built: dict = {}
@@ -130,8 +134,10 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                     elif isinstance(evt, ToolCallEndEvent):
                         name, arg_chunks = calls.pop(evt.tool_call_id, ("", []))
                         arguments = "".join(arg_chunks)
+                        # purpose 先算：实时帧与 span 行里的工具展示名共用一个口径
+                        purpose = extract_purpose(name, arguments)
                         collector.on_tool_call_end(evt.reply_id, evt.tool_call_id,
-                                                   arguments)
+                                                   arguments, purpose=purpose)
                         if name == "present_output":
                             known = {a["path"] for a in artifacts}
                             for item in _parse_present_output_args(arguments):
@@ -142,7 +148,6 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                                 await _publish(turn_id, EVT_TURN_ARTIFACTS,
                                                {"artifacts": artifacts})
                             continue
-                        purpose = extract_purpose(name, arguments)
                         trace = {"tool": name, "toolCallId": evt.tool_call_id,
                                  "arguments": arguments}
                         if purpose:

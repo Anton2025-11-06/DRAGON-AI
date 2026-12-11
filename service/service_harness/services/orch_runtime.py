@@ -66,7 +66,7 @@ async def ensure_runnable(login_user: dict, mode: str, config_id: int) -> None:
 async def runtime_config(mode: str, config_id: int) -> Optional[dict]:
     """worker 运行时解析（不做鉴权）：返回参数化 build_agent / 流水线所需事实。
 
-    single 返回 {mounts, system_prompt, agent_name, status}；
+    single 返回 {mounts, system_prompt, agent_name, agent_label, status}；
     team/goal/sop 在各自 Task 返回流水线拓扑（成员/主/执行者/检查者/步骤）。
     """
     if mode == "single":

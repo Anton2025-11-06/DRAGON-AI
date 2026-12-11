@@ -271,7 +271,11 @@ async def _replay_finished_turn(turn_id: str, snap: dict) -> AsyncIterator[str]:
 
 
 def _tool_completed_payload(step: dict, calls: list) -> dict:
-    """由 TOOL span 回推 tool.completed 帧（与老口径同形状，purpose 只活在列里）。"""
+    """由 TOOL span 回推 tool.completed 帧（与老口径同形状，purpose 只活在列里）。
+
+    purpose 优先取消息行的 ``tool_calls`` 列（实时流当时发出去的那一份），列里没有
+    才退回 span 自己存的展示名——两者同一口径，但老行可能只写了其中一边。
+    """
     call_id = step.get("spanId")
     payload = {"tool": step.get("tool") or "", "toolCallId": call_id,
                "arguments": step.get("arguments")}
@@ -279,6 +283,9 @@ def _tool_completed_payload(step: dict, calls: list) -> dict:
         if call.get("toolCallId") == call_id and call.get("purpose"):
             payload["purpose"] = call.get("purpose")
             break
+    else:
+        if step.get("toolLabel"):
+            payload["purpose"] = step["toolLabel"]
     return payload
 
 

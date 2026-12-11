@@ -56,6 +56,10 @@ THINKING_MAX = 8000         # 单个 MODEL span 期间的思考增量上限
 ERROR_MAX = 2000            # 单步失败原因上限
 MAX_STEPS_PER_TURN = 3000   # 单轮 span 行数上限：超出后只累 summary、置 stepsCapped
 SOURCE_INLINE_MAX = 20      # tool.result.completed 帧里内联来源条数上限（落库不受限）
+NAME_MAX = 128              # 参与者/工具名列宽（技术名与智能体展示名共用，超长直接裁）
+# 工具展示名列宽：装的是模型写的 purpose 整句，要比着 purpose.PURPOSE_MAX_CHARS(200) 给。
+# 两处不一致会让「同一句话实时帧里是长的、落库后是短的」，回放标题跟当时看到的对不上
+TOOL_LABEL_MAX = 256
 
 # 不进 TOOL span 的工具：present_output 是收尾登记（产物走 artifacts 帧/列），
 # 当成工具行会重复占位；但它照样要占一个 seq，否则轮内序号出现空洞
@@ -68,11 +72,13 @@ SOURCE_KEYS = ("kb", "kb_id", "doc", "doc_id", "chunk_id", "chunk_index", "chunk
                "title_path", "page_num", "score", "recall", "graph_entity")
 
 # 对外暴露的列（顺序即接口/回放看到的字段集，_dto_from 与 step_dto 共用一份）
-STEP_COLUMNS = ("seq", "span_id", "parent_span_id", "kind", "agent_name", "reply_id",
-                "iteration", "tool_name", "model_name", "arguments", "thinking",
-                "result_text", "result_state", "sources", "truncated", "input_tokens",
-                "output_tokens", "cache_input_tokens", "duration_ms", "started_at",
-                "finished_at", "error")
+# agent_label / tool_label 是「给用户看的名字」，技术名（agent_name/tool_name）继续留着
+# 做归属键与排障检索——两者都在，前端才能既显示中文成员名又能在详情里看到 leader_3
+STEP_COLUMNS = ("seq", "span_id", "parent_span_id", "kind", "agent_name", "agent_label",
+                "reply_id", "iteration", "tool_name", "tool_label", "model_name",
+                "arguments", "thinking", "result_text", "result_state", "sources",
+                "truncated", "input_tokens", "output_tokens", "cache_input_tokens",
+                "duration_ms", "started_at", "finished_at", "error")
 
 
 def _dto_from(cols: dict) -> dict:
@@ -82,9 +88,11 @@ def _dto_from(cols: dict) -> dict:
     return {
         "seq": cols.get("seq") or 0, "spanId": cols.get("span_id"),
         "parentSpanId": cols.get("parent_span_id"), "kind": cols.get("kind"),
-        "agent": cols.get("agent_name"), "replyId": cols.get("reply_id"),
+        "agent": cols.get("agent_name"), "agentLabel": cols.get("agent_label"),
+        "replyId": cols.get("reply_id"),
         "iteration": cols.get("iteration") or 0,
-        "tool": cols.get("tool_name"), "modelName": cols.get("model_name"),
+        "tool": cols.get("tool_name"), "toolLabel": cols.get("tool_label"),
+        "modelName": cols.get("model_name"),
         "arguments": cols.get("arguments"), "thinking": cols.get("thinking"),
         "resultText": cols.get("result_text"), "state": cols.get("result_state"),
         "sources": cols.get("sources") or [], "truncated": bool(cols.get("truncated")),
@@ -119,8 +127,10 @@ class _Span:
     parent_span_id: Optional[str] = None
     reply_id: Optional[str] = None
     agent_name: Optional[str] = None
+    agent_label: Optional[str] = None
     iteration: int = 0
     tool_name: Optional[str] = None
+    tool_label: Optional[str] = None
     model_name: Optional[str] = None
     arguments: Optional[str] = None
     thinking_parts: list[str] = field(default_factory=list)
@@ -179,9 +189,12 @@ class _Span:
         self.seal()
         return {
             "seq": self.seq, "span_id": self.span_id, "parent_span_id": self.parent_span_id,
-            "kind": self.kind, "agent_name": _clip(self.agent_name, 128),
+            "kind": self.kind, "agent_name": _clip(self.agent_name, NAME_MAX),
+            "agent_label": _clip(self.agent_label, NAME_MAX),
             "reply_id": self.reply_id, "iteration": self.iteration,
-            "tool_name": _clip(self.tool_name, 128), "model_name": _clip(self.model_name, 128),
+            "tool_name": _clip(self.tool_name, NAME_MAX),
+            "tool_label": _clip(self.tool_label, TOOL_LABEL_MAX),
+            "model_name": _clip(self.model_name, NAME_MAX),
             "arguments": self.arguments, "thinking": self.thinking,
             "result_text": self.result_text, "result_state": self.result_state,
             "sources": self.sources, "truncated": self.truncated,
@@ -205,14 +218,25 @@ class TraceCollector:
 
     挂载规则：``AGENT``（一次 reply 的根）← ``MODEL``（每次 LLM 调用）← ``TOOL``
     （挂到该 reply 内**最近一个已结束的 MODEL span**，没有则挂 AGENT）。
+
+    展示名两个来源，都由调用方（worker）递进来，本模块不去 import 编排 service：
+    - ``agent_labels``：编排内部名（leader_3 / member_5_2 / orch_agent_1）→ 配置里的角
+      色名。团队同名成员靠内部名区分，所以映射只能按名字给、不能只留一个默认值；
+    - ``tool_label``：模型在入参里写的 purpose（由 worker 的 extract_purpose 算好，
+      那个模块顶层依赖 agentscope，采集器不能碰）。
     """
 
     def __init__(self, turn_id: str, session_id: int,
-                 default_agent_name: Optional[str] = None) -> None:
+                 default_agent_name: Optional[str] = None,
+                 default_agent_label: Optional[str] = None,
+                 agent_labels: Optional[dict[str, str]] = None) -> None:
         self.turn_id = str(turn_id)
         self.session_id = int(session_id or 0)
         # 单智能体模式没有 ReplyStartEvent 也要能定归属，用调用方传的名字兜底
         self.default_agent_name = default_agent_name or None
+        self.default_agent_label = default_agent_label or None
+        # 内部名 → 展示名；只用于补 label，不参与任何归属判定
+        self.agent_labels: dict[str, str] = dict(agent_labels or {})
         self.spans: list[_Span] = []
         self.steps_capped = False
         self.status = TURN_RUNNING
@@ -276,6 +300,15 @@ class TraceCollector:
             self.steps_capped = True
         return span
 
+    def _agent_label(self, name: Optional[str]) -> Optional[str]:
+        """参与者内部名 → 展示名；查不到返回 None，由前端回落内部名。"""
+        if not name:
+            return self.default_agent_label or None
+        label = self.agent_labels.get(name)
+        if not label and name == self.default_agent_name:
+            label = self.default_agent_label
+        return label or None
+
     def _ensure_agent(self, reply_id: Optional[str],
                       name: Optional[str] = None) -> _Span:
         """取/建该 reply 的 AGENT 根 span（缺 ReplyStartEvent 时按兜底名补建）。"""
@@ -284,10 +317,13 @@ class TraceCollector:
         if agent is not None:
             if name and not agent.agent_name:
                 agent.agent_name = name
+                agent.agent_label = agent.agent_label or self._agent_label(name)
                 self._reply_agent[key] = name
             return agent
+        display = name or self.default_agent_name
         agent = self._new_span(KIND_AGENT, reply_id or None, None,
-                               f"a{(key or 'root')[:12]}", name or self.default_agent_name)
+                               f"a{(key or 'root')[:12]}", display,
+                               agent_label=self._agent_label(display))
         self._agent_by_reply[key] = agent
         self._reply_agent[key] = agent.agent_name
         return agent
@@ -296,7 +332,8 @@ class TraceCollector:
         key = name or self.default_agent_name or "unknown"
         stat = self._agents.get(key)
         if stat is None:
-            stat = {"name": key, "modelCalls": 0, "toolCalls": 0,
+            stat = {"name": key, "label": self._agent_label(key),
+                    "modelCalls": 0, "toolCalls": 0,
                     "inputTokens": 0, "outputTokens": 0, "durationMs": 0}
             self._agents[key] = stat
         return stat
@@ -335,8 +372,8 @@ class TraceCollector:
         self._iters[key] = self._iters.get(key, 0) + 1
         iteration = self._iters[key]
         span = self._new_span(KIND_MODEL, reply_id, agent, f"m{agent.seq}_{iteration}",
-                              agent.agent_name, iteration=iteration,
-                              model_name=_clip(model_name, 128))
+                              agent.agent_name, iteration=iteration, agent_label=agent.agent_label,
+                              model_name=_clip(model_name, NAME_MAX))
         loose = self._loose_thinking.pop(key, None)
         if loose:
             for part in loose:
@@ -392,19 +429,25 @@ class TraceCollector:
         agent = self._ensure_agent(reply_id)
         self._pending_calls[tool_call_id] = {
             "reply_id": reply_id, "tool": tool_name,
-            "agent_name": agent.agent_name,
+            "agent_name": agent.agent_name, "agent_label": agent.agent_label,
             "iteration": self._iters.get(reply_id or "", 0),
             "seq": self._next_seq(),
         }
 
     def on_tool_call_end(self, reply_id: Optional[str], tool_call_id: str,
-                         arguments: str) -> None:
-        """ToolCallEndEvent：入参流式累积完毕，整段填进 pending。"""
+                         arguments: str, purpose: Optional[str] = None) -> None:
+        """ToolCallEndEvent：入参流式累积完毕，整段填进 pending（顺手带模型写的用途）。
+
+        purpose 由 worker 调 :func:`extract_purpose` 算好传进来——那个模块顶层
+        import 了 agentscope，本模块只能收拆好的字符串。
+        """
         pending = self._pending_calls.get(tool_call_id)
         if pending is None:
             self.on_tool_call_start(reply_id, tool_call_id, "")
             pending = self._pending_calls[tool_call_id]
         pending["arguments"] = _clip(arguments, ARGUMENTS_MAX)
+        if purpose and not pending.get("label"):
+            pending["label"] = _clip(purpose, TOOL_LABEL_MAX)
 
     def on_tool_result_start(self, tool_call_id: str, reply_id: Optional[str] = None,
                              tool_name: Optional[str] = None) -> Optional[_Span]:
@@ -424,7 +467,10 @@ class TraceCollector:
         span = self._new_span(
             KIND_TOOL, rid, parent or agent, tool_call_id[:64],
             (parent.agent_name if parent else None) or agent.agent_name,
-            seq=pending.get("seq"), tool_name=_clip(name, 128),
+            seq=pending.get("seq"), tool_name=_clip(name, NAME_MAX),
+            tool_label=pending.get("label"),
+            agent_label=(parent.agent_label if parent else None) or agent.agent_label
+            or pending.get("agent_label"),
             arguments=pending.get("arguments"), iteration=iteration or 0,
         )
         self._tool_spans[tool_call_id] = span
@@ -589,7 +635,8 @@ def model_frame(span: dict, usage: Optional[dict] = None) -> dict:
     """EVT_MODEL_COMPLETED 的 payload。"""
     return {
         "spanId": span.get("spanId"), "replyId": span.get("replyId"),
-        "agent": span.get("agent"), "iteration": span.get("iteration"),
+        "agent": span.get("agent"), "agentLabel": span.get("agentLabel"),
+        "iteration": span.get("iteration"),
         "modelName": span.get("modelName"),
         "inputTokens": span.get("inputTokens", 0), "outputTokens": span.get("outputTokens", 0),
         "durationMs": span.get("durationMs", 0), "error": span.get("error"),
@@ -603,10 +650,11 @@ def tool_result_frame(span: dict) -> dict:
     sources = span.get("sources") or []
     payload = {
         "toolCallId": span.get("spanId"), "tool": span.get("tool"),
+        "toolLabel": span.get("toolLabel"),
         "state": span.get("state") or "success", "durationMs": span.get("durationMs", 0),
         "resultPreview": (span.get("resultText") or "")[:RESULT_PREVIEW_MAX],
         "truncated": bool(span.get("truncated")), "sourceCount": len(sources),
-        "agent": span.get("agent"),
+        "agent": span.get("agent"), "agentLabel": span.get("agentLabel"),
     }
     if sources and len(sources) <= SOURCE_INLINE_MAX:
         payload["sources"] = sources

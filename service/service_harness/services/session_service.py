@@ -228,6 +228,9 @@ class HarnessSessionService:
         只读 step 表、不看会话归属：这是运维视角的聚合而不是某个人的对话，所以
         收口在路由的 @has_permission 上（ADMIN 天然放行）。能这样聚合正是当初
         把 span 拆成明细表而不是往消息行塞一棵 JSON 树的原因。
+
+        span 表/列还没升上来（没跑 harness_trace_upgrade.sql）时整块降级成空结果：
+        ORM 的全列 SELECT 缺列就是 Unknown column，聚合页看的是趋势，缺数据比 500 有用。
         """
         window = max(1, min(int(days or 7), 365))
         since = datetime.now() - timedelta(days=window)
@@ -239,28 +242,37 @@ class HarnessSessionService:
         fail_sum = func.sum(case((failed, 1), else_=0))
         tokens_sum = func.sum(HarnessTraceStep.input_tokens
                               + HarnessTraceStep.output_tokens)
-        async with mysql_client.get_session() as session:
-            tool_rows = (await session.execute(
-                select(HarnessTraceStep.tool_name, func.count(), fail_sum,
-                       func.avg(HarnessTraceStep.duration_ms),
-                       func.max(HarnessTraceStep.duration_ms),
-                       func.sum(HarnessTraceStep.duration_ms))
-                .where(HarnessTraceStep.create_time >= since,
-                       HarnessTraceStep.kind == KIND_TOOL)
-                .group_by(HarnessTraceStep.tool_name)
-            )).all()
-            agent_rows = (await session.execute(
-                select(HarnessTraceStep.agent_name, func.count(), fail_sum,
-                       func.avg(HarnessTraceStep.duration_ms),
-                       func.max(HarnessTraceStep.duration_ms), tokens_sum)
-                .where(HarnessTraceStep.create_time >= since)
-                .group_by(HarnessTraceStep.agent_name)
-            )).all()
-            totals = (await session.execute(
-                select(func.count(), func.count(func.distinct(HarnessTraceStep.turn_id)),
-                       fail_sum, tokens_sum)
-                .where(HarnessTraceStep.create_time >= since)
-            )).one()
+        try:
+            async with mysql_client.get_session() as session:
+                tool_rows = (await session.execute(
+                    select(HarnessTraceStep.tool_name, func.count(), fail_sum,
+                           func.avg(HarnessTraceStep.duration_ms),
+                           func.max(HarnessTraceStep.duration_ms),
+                           func.sum(HarnessTraceStep.duration_ms))
+                    .where(HarnessTraceStep.create_time >= since,
+                           HarnessTraceStep.kind == KIND_TOOL)
+                    .group_by(HarnessTraceStep.tool_name)
+                )).all()
+                agent_rows = (await session.execute(
+                    select(HarnessTraceStep.agent_name, func.count(), fail_sum,
+                           func.avg(HarnessTraceStep.duration_ms),
+                           func.max(HarnessTraceStep.duration_ms), tokens_sum,
+                           # 同一内部名下的展示名只有一个（label 由名字派生），max 只为满
+                           # 足 ONLY_FULL_GROUP_BY，顺便跳过 NULL
+                           func.max(HarnessTraceStep.agent_label))
+                    .where(HarnessTraceStep.create_time >= since)
+                    .group_by(HarnessTraceStep.agent_name)
+                )).all()
+                totals = (await session.execute(
+                    select(func.count(), func.count(func.distinct(HarnessTraceStep.turn_id)),
+                           fail_sum, tokens_sum)
+                    .where(HarnessTraceStep.create_time >= since)
+                )).one()
+        except Exception as e:  # noqa: BLE001
+            # 老库缺表缺列、span 表还在建新库首批写入都可能撞上；其余读口同样是
+            # catch 住记 warning 后空结果（见 harness_trace.load_turn_steps），这里保持同口径
+            log.warning("harness trace stats unavailable: {}", e)
+            tool_rows, agent_rows, totals = [], [], (0, 0, 0, 0)
 
         def _num(value) -> int:
             return int(value or 0)
@@ -270,7 +282,7 @@ class HarnessSessionService:
                          "maxMs": _num(r[4]), "totalMs": _num(r[5])}
                         for r in tool_rows),
                        key=lambda item: (-item["totalMs"], -item["calls"]))
-        agents = sorted(({"agent": r[0] or "unknown", "steps": _num(r[1]),
+        agents = sorted(({"agent": r[0] or "unknown", "label": r[6], "steps": _num(r[1]),
                           "failures": _num(r[2]), "avgMs": _num(r[3]),
                           "maxMs": _num(r[4]), "totalTokens": _num(r[5])}
                          for r in agent_rows),

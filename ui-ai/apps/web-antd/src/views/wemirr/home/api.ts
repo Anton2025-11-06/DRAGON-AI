@@ -72,10 +72,14 @@ export interface TraceStep {
   kind: 'AGENT' | 'MODEL' | 'TOOL';
   /** 参与者归属（编排一轮多 Agent：leader_x/member_x_i/executor_x…） */
   agent?: null | string;
+  /** 参与者展示名（编排配置里的自定义名）；空=老行，标题回落 agent */
+  agentLabel?: null | string;
   replyId?: null | string;
   /** 该回复内第几轮 ReAct */
   iteration?: number;
   tool?: null | string;
+  /** 工具展示名（模型在入参 purpose 里写的那句用途）；空=没填，回落 tool */
+  toolLabel?: null | string;
   modelName?: null | string;
   arguments?: null | string;
   thinking?: null | string;
@@ -135,6 +139,8 @@ export interface TraceSummary {
 
 export interface TraceAgentStat {
   name: string;
+  /** 展示名（编排配置里的自定义名/角色名），没起名时为空 */
+  label?: null | string;
   modelCalls: number;
   toolCalls: number;
   inputTokens: number;
@@ -278,6 +284,10 @@ export interface HarnessFrame {
   replyId?: string;
   /** 该步归属的参与者名（编排一轮多 Agent 才看得出是谁干的） */
   agent?: string;
+  /** 参与者展示名（自定义名）；model.completed / tool.result.completed 带 */
+  agentLabel?: string;
+  /** 工具展示名（tool.result.completed 带的 purpose） */
+  toolLabel?: string;
   /** model.completed：该回复内第几轮 ReAct */
   iteration?: number;
   modelName?: string;

@@ -50,6 +50,8 @@ from service.service_harness.agent.tools.purpose import (
 AGENT_ID = "harness_agent"
 # Agent.name（ToolCallBlock 挂靠的消息名；state.get_awaiting_tool_calls 按它取）
 AGENT_NAME = "deep_explore"
+# 执行链路面板上的展示名：AGENT_NAME 是框架标识（进不了用户界面），这一份才是给人读的
+AGENT_LABEL = "深度探索"
 # 提前收敛的纠正提醒预算（次/轮）：用完仍坚持收尾就放行，见 AutonomyGuard
 MAX_CONTINUE_NUDGES = 3
 # 工具批次异常自愈续跑预算（次/轮）：用完仍失败就认败交外层判 FAILED，见 ToolErrorRecovery
