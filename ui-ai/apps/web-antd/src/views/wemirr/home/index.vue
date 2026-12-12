@@ -73,6 +73,7 @@ type Segment =
       id: string;
       tool: string;
       arguments: string;
+      /** 工具执行已完成（tool.result.completed 回填后置真，非 tool.completed）：控制对钩 vs 转圈 */
       done: boolean;
       /** 真执行段耗时（tool.result.completed 回填，只有 span 采集上线后的轮次有） */
       durationMs?: number;
@@ -1633,7 +1634,13 @@ export default defineComponent({
       });
     }
 
-    /** 工具完成：优先按 toolCallId 命中，退回同名最近未完成段补入参置完成 */
+    /**
+     * 工具调用帧收口（tool.completed）：入参已攒完，填 purpose/arguments 到已有段。
+     *
+     * **不置 done=true**：done 追踪的是「工具执行完成」（由 tool.result.completed
+     * 回填耗时/状态后置真），tool.completed 仅代表模型把调用入参拼完、沙箱还在跑。
+     * 过早置真会让对钩在工具执行期间就亮起来，与用户预期不符。
+     */
     function finishTool(
       msg: ChatMsg,
       tool: string,
@@ -1658,25 +1665,27 @@ export default defineComponent({
         target.arguments = argumentsText;
         // 本轮没有 purpose 不要把已有的抹掉（实时流下 purpose 只会随 completed 帧到）
         if (purpose) target.purpose = purpose;
-        target.done = true;
+        // done 留给 tool.result.completed 置真，这里只补入参不判完成
       } else {
         segs.push({
           kind: 'tool',
           id: toolCallId || nextSegId(),
           tool,
           arguments: argumentsText,
-          done: true,
+          // 同样不置 done=true：没有 tool.started 时也要等执行结果帧才判完成
+          done: false,
           purpose,
         });
       }
     }
 
     /**
-     * 工具执行结果（tool.result.completed）：按 toolCallId 命中段回填耗时/状态/结果摘要。
+     * 工具执行完成（tool.result.completed）：按 toolCallId 命中段回填耗时/状态/结果摘要，
+     * 并置 done=true（实时流中唯一把工具段标为完成的位置）。
      *
      * 命不中就直接丢：那一行可能根本没开过工具段（被自愈吞掉的步、或 started 帧丢了），
      * 硬造一行会和回放里 tool_calls 折出的工具行重影。行数永远以
-     * tool.started/tool.completed 为准，结果帧只负责给已有行填字段。
+     * tool.started/tool.completed 为准，结果帧只负责给已有行填字段并判完成。
      */
     function finishToolResult(msg: ChatMsg, frame: api.HarnessFrame) {
       const id = frame.toolCallId;
