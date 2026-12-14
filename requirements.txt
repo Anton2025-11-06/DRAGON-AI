@@ -67,6 +67,7 @@ markdown>=3.6
 
 # 智能体自主规划框架
 agentscope>=2.0.9
+agentscope[reme]>=2.0.9
 # HTTP 流式输出
 sse-starlette>=2.1.0
 # 沙箱进程管理

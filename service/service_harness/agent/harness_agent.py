@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 from agentscope.agent import Agent, InjectionConfig, ReActConfig, ContextConfig
+from agentscope.middleware import AgenticMemoryMiddleware
 from agentscope.permission import (
     AdditionalWorkingDirectory, PermissionMode,
 )
@@ -35,6 +36,7 @@ from agentscope.tool import (
     TaskList, TaskUpdate, Toolkit, Write,
 )
 
+from common.common_log.log_init import log
 from service.service_harness.agent.harness_middlewares import (
     AutonomyGuard, ToolErrorRecovery,
 )
@@ -79,6 +81,39 @@ def _context_config():
         compression_fallback_to_truncation=True,
         compression_tool_enabled=True
     )
+
+
+def _memory_middlewares(workspace: Any) -> list:
+    """长期记忆中间件（跨会话的 Markdown 记忆库）；拿不到沙箱上下文就不装。
+
+    AgenticMemoryMiddleware 把记忆放在 ``{workdir}/Memory/``：MEMORY.md 当索引随
+    系统提示词注入，主题文件由一条并发的异步检索任务按需挑 ≤5 份注进上下文。
+    存取全走沙箱 backend，与 build_toolkit 里 Read/Write/Grep 用的是同一只
+    backend 实例（get_backend 返回缓存对象，轮内重连也是原地换它的 _sandbox），
+    所以模型能用内置文件工具读写这份记忆，沙箱重连后中间件也不会指向死句柄。
+    workdir 取 workspace.workdir——沙箱侧路径（OpenSandboxWorkspace 恒为
+    /workspace），不是宿主机路径。
+
+    排在中间件链最外层：一次回复只启一次检索，AutonomyGuard 的续跑与
+    ToolErrorRecovery 的自愈重入（next_handler(inputs=None)）都包在它之内，
+    不会重复起检索任务、也不会被重入的 finally 提前清掉在途任务。
+
+    记忆是增强项：取不到 backend / workdir 时返回空表，退回不装记忆的原口径，
+    不牵动本轮对话。
+    """
+    workdir = str(getattr(workspace, "workdir", "") or "")
+    get_backend = getattr(workspace, "get_backend", None)
+    if not workdir or not callable(get_backend):
+        log.warning(
+            "harness agentic memory disabled: workdir={} backend unavailable",
+            workdir)
+        return []
+    try:
+        backend = get_backend()
+    except Exception as e:  # noqa: BLE001  沙箱异常不应导致本轮起不来
+        log.warning("harness agentic memory disabled: {}", e)
+        return []
+    return [AgenticMemoryMiddleware(workdir=workdir, backend=backend)]
 
 
 def apply_permission_policy(state: AgentState, workdir: str) -> None:
@@ -227,7 +262,8 @@ async def build_agent(state: AgentState, workspace: Any, model: Any,
                       mount_summary: dict | None = None,
                       *, system_prompt: str | None = None,
                       agent_name: str = AGENT_NAME,
-                      max_iters: int = 200) -> Agent:
+                      max_iters: int = 200,
+                      enable_memory: bool = True) -> Agent:
     """用恢复出来的 state 组装智能体（工具集与模型每轮按最新配置重建）。
 
     mounted_tools / mount_summary 来自 mount_loader.load_mounted（本轮挂载的
@@ -237,7 +273,10 @@ async def build_agent(state: AgentState, workspace: Any, model: Any,
     - system_prompt 传入即覆盖深度探索那份主干段；仍自动拼接挂载能力说明段与
       沙箱自述；
     - agent_name 传入即覆盖 Agent.name（编排里按成员区分各 Agent）；
-    - max_iters 透传 ReActConfig（编排成员可给更小的自主轮数）。
+    - max_iters 透传 ReActConfig（编排成员可给更小的自主轮数）；
+    - enable_memory=False 即不装长期记忆中间件。编排流水线按角色控制装不装
+      （只给面向用户、接触事实的那一路装：团队 leader、目标 executor、SOP 各步
+      executor；成员与检查者不装），理由见 orch_pipelines 模块头。
     """
     apply_permission_policy(state, str(getattr(workspace, "workdir", "")))
     return Agent(
@@ -248,10 +287,14 @@ async def build_agent(state: AgentState, workspace: Any, model: Any,
         model=model,
         state=state,
         toolkit=await build_toolkit(workspace, mounted_tools),
+        # 长期记忆：跨会话记住用户画像/偏好/反馈（装在链最外层，理由见 helper；
+        # enable_memory=False 的成员不装——全员装会把提示词注入与并发检索按参与
+        # 人数放大，且团队并发下多成员同写一份 MEMORY.md 会互相覆盖）
         # 自主性闸门：清单未走完就想纯文本收尾时压掉结束事件、再推一轮；
         # 工具批次异常自愈：捕获抛出、补 ERROR 结果、续跑让模型自行修复（单智能体
         # 与编排流水线成员都经此装配，异常在成员 _reply 边界被接住，流水线看到连续流）
-        middlewares=[AutonomyGuard(max_nudges=MAX_CONTINUE_NUDGES),
+        middlewares=[*(_memory_middlewares(workspace) if enable_memory else []),
+                     AutonomyGuard(max_nudges=MAX_CONTINUE_NUDGES),
                      ToolErrorRecovery(max_recoveries=MAX_TOOL_RECOVERIES)],
         offloader=workspace,
         react_config=ReActConfig(max_iters=max_iters),

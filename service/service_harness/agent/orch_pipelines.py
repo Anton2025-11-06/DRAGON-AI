@@ -11,6 +11,17 @@ worker（arq_tasks.tasks.harness_pipeline.run_pipeline_turn）在一轮里这样
    SOPEngine，返回 (stream, primary, persist_specs)；
 4. worker 消费 stream（与深度探索同一套事件→帧转换）+ 收尾把各 state 写回 Redis。
 
+长期记忆只给「面向用户、接触事实」那一路（participant 的 memory_owner 标记）：
+团队 leader、目标 executor、SOP 各步 executor 装，子成员与检查者不装。三个原因：
+- 成本：记忆段是 ~300 行提示词 + 每 Agent 两次沙箱 round-trip（建目录/读索引）
+  + 每轮一次并发检索 LLM 调用，按参与人数放大；目标模式还有 max_iters 循环；
+- 竞态：TeamPipeline 同组成员并发跑（_team_pipeline 里的 asyncio.gather），而全员
+  共用同一只沙箱，多个写者同写一份 /workspace/Memory/MEMORY.md 会互相覆盖；
+- 命中率：检索 query 取本轮 inputs，成员收到的是 leader 转派的任务描述、不是用户
+  原话，拿它选记忆文件基本白烧（检查者职责是判定，用户偏好只会污染判定）。
+代价：只装了记忆的成员才会写记忆，其他人干活的发现不会入库——要记住的东西
+得经 leader/executor 那一手。
+
 AgentState 键隔离与各模式语义（计划 §5，用户明确要求）：
 - 团队：主 Agent 一份 state（orch_team_{cid}_leader / str(sid)），子 Agent 各按
   主session_id + ":" + index 独立一份（并发绝不能共用，一成员一份）；
@@ -55,9 +66,10 @@ def plan(mode: str, cfg: dict, session_id: int) -> dict:
 
     返回 {participants:[...], pipeline:{...}, primary_id:str}；participants 每项：
       id / agent_id_key / session_key / state_group(可空) / agent_name / label /
-      system_prompt / mounts / description / subject / max_attempts。
+      system_prompt / mounts / description / subject / max_attempts / memory_owner。
     ``agent_name`` 是 agentscope 侧的参与者标识（带配置 id，保证唯一），``label``
-    才是执行链路面板上显示的那个名字。
+    才是执行链路面板上显示的那个名字；``memory_owner`` 判该参与者装不装长期记忆
+    （口径见模块头，缺省 False 即不装）。
     """
     cid = int(cfg.get("config_id") or 0)
     sid = str(session_id)
@@ -73,7 +85,7 @@ def plan(mode: str, cfg: dict, session_id: int) -> dict:
 def _participant(*, id_: str, agent_id_key: str, session_key: str, agent_name: str,
                  snapshot: dict, state_group: Optional[str] = None,
                  description: str = "", subject: str = "", max_attempts: int = 3,
-                 label: str = "") -> dict:
+                 label: str = "", memory_owner: bool = False) -> dict:
     snapshot = snapshot or {}
     return {
         "id": id_, "agent_id_key": agent_id_key, "session_key": session_key,
@@ -84,6 +96,8 @@ def _participant(*, id_: str, agent_id_key: str, session_key: str, agent_name: s
         "trusted": snapshot.get("trusted") or {},
         "description": description or snapshot.get("description") or "",
         "subject": subject, "max_attempts": max_attempts,
+        # 谁装长期记忆（只给面向用户/接触事实的角色，见模块头）
+        "memory_owner": bool(memory_owner),
     }
 
 
@@ -92,7 +106,9 @@ def _plan_team(cid: int, sid: str, cfg: dict) -> dict:
     members = cfg.get("members") or []
     leader = _participant(id_="leader", agent_id_key=f"orch_team_{cid}_leader",
                           session_key=sid, agent_name=f"leader_{cid}",
-                          snapshot=leader_snap, label=_role_label(leader_snap, "队长"))
+                          snapshot=leader_snap, label=_role_label(leader_snap, "队长"),
+                          # 只有队长直接接用户消息，记忆只给它（子成员并发同写会串）
+                          memory_owner=True)
     participants = [leader]
     member_ids = []
     for m in members:
@@ -117,11 +133,15 @@ def _plan_goal(cid: int, sid: str, cfg: dict) -> dict:
     executor = _participant(id_="executor", agent_id_key=f"orch_goal_{cid}",
                             session_key=sid, agent_name=f"executor_{cid}",
                             snapshot=executor_snap, state_group="shared",
-                            label=_role_label(executor_snap, "执行者"))
+                            label=_role_label(executor_snap, "执行者"),
+                            # 执行者才是干活、接触事实与用户目标那一方
+                            memory_owner=True)
     verifier = _participant(id_="verifier", agent_id_key=f"orch_goal_{cid}",
                             session_key=sid, agent_name=f"verifier_{cid}",
                             snapshot=verifier_snap, state_group="shared",
-                            label=_role_label(verifier_snap, "检查者"))
+                            label=_role_label(verifier_snap, "检查者"),
+                            # 检查者只判达成，用户偏好注入对它无价值且污染判定
+                            memory_owner=False)
     return {"participants": [executor, verifier], "primary_id": "executor",
             "pipeline": {"kind": "goal", "executor_id": "executor", "verifier_id": "verifier",
                          "max_iters": int(cfg.get("max_iters") or 10),
@@ -141,7 +161,10 @@ def _plan_sop(cid: int, sid: str, cfg: dict) -> dict:
             state_group="shared", subject=step.get("subject") or f"step{i}",
             description=step.get("description") or "",
             max_attempts=int(step.get("max_attempts") or 3),
-            label=_role_label(exec_snap, f"节点{i + 1}执行者")))
+            label=_role_label(exec_snap, f"节点{i + 1}执行者"),
+            # 各步执行者都装：SOP 是顺序流（同刻只有一个节点在跑），多装
+            # 不引入并发写竞态，而它们才是各自接触事实的那一方
+            memory_owner=True))
         ver = None
         if step.get("verifier"):
             ver_snap = step["verifier"]
@@ -149,7 +172,9 @@ def _plan_sop(cid: int, sid: str, cfg: dict) -> dict:
                 id_=ver_id, agent_id_key=f"orch_sop_{cid}", session_key=sid,
                 agent_name=f"sop{cid}_step{i}_ver", snapshot=ver_snap,
                 state_group="shared",
-                label=_role_label(ver_snap, f"节点{i + 1}检查者")))
+                label=_role_label(ver_snap, f"节点{i + 1}检查者"),
+                # 检查者不装（与目标模式同一口径）
+                memory_owner=False))
             ver = ver_id
         steps.append({"subject": step.get("subject") or f"step{i}",
                       "description": step.get("description") or "",
@@ -199,7 +224,9 @@ async def build_pipeline_stream(plan_result: dict, *, storage: Any, user_key: st
             mounted_tools=bundle.tools if bundle else None,
             mount_summary=bundle.summary if bundle else None,
             system_prompt=p["system_prompt"], agent_name=p["agent_name"],
-            max_iters=DEFAULT_MAX_ITERS)
+            max_iters=DEFAULT_MAX_ITERS,
+            # 长期记忆按角色装（plan 阶段定的 memory_owner，缺字段即不装）
+            enable_memory=bool(p.get("memory_owner")))
 
     # 3) 组装流水线并生成事件流
     meta = plan_result["pipeline"]
