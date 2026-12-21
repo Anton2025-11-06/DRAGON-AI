@@ -16,7 +16,6 @@ import type { KbOption } from '../doc/api';
 import type {
   KbSubResp,
   KbSubSaveReq,
-  KbSubStatus,
   KbSubStrategy,
 } from './api';
 
@@ -63,13 +62,10 @@ import {
   KbSubDetail,
   KbSubOptions,
   KbSubPage,
-  KBSUB_STATUS_COLORS,
-  KBSUB_STATUS_LABELS,
   KB_SCOPE_DISCOVER,
   KB_SCOPE_FIXED,
   KB_SCOPE_OPTIONS,
   RETRIEVE_MODE_OPTIONS,
-  SetKbSubStatus,
   STRATEGY_CUSTOM,
   STRATEGY_FIXED,
   STRATEGY_MODE_OPTIONS,
@@ -85,13 +81,8 @@ const canDelete = computed(() => hasPermission('ai:kb:sub:delete'));
 // ==================== 一、列表 ====================
 const rows = ref<KbSubResp[]>([]);
 const loading = ref(false);
-const filter = reactive({ name: '', status: undefined as string | undefined });
+const filter = reactive({ name: '' });
 const pagination = reactive({ current: 1, pageSize: 10, total: 0 });
-
-const statusOptions = Object.entries(KBSUB_STATUS_LABELS).map(([value, label]) => ({
-  label,
-  value,
-}));
 
 async function loadList() {
   if (!canList.value) return;
@@ -101,7 +92,6 @@ async function loadList() {
       current: pagination.current,
       size: pagination.pageSize,
       name: filter.name.trim() || undefined,
-      status: filter.status,
     });
     rows.value = res.records;
     pagination.total = res.total;
@@ -121,7 +111,6 @@ function onTableChange(pg: any) {
 
 function resetFilter() {
   filter.name = '';
-  filter.status = undefined;
   pagination.current = 1;
   loadList();
 }
@@ -132,7 +121,6 @@ const columns: any[] = [
   { title: '暴露方式', key: 'exposeTypes', width: 140 },
   { title: '策略模式', key: 'strategyMode', width: 120 },
   { title: '限流/次分', dataIndex: 'rateLimit', key: 'rateLimit', width: 90 },
-  { title: '状态', dataIndex: 'status', key: 'status', width: 90 },
   { title: '调用次数', dataIndex: 'totalCalls', key: 'totalCalls', width: 90 },
   { title: '最近调用', dataIndex: 'lastUsedTime', key: 'lastUsedTime', width: 160 },
   { title: '创建时间', dataIndex: 'createTime', key: 'createTime', width: 160 },
@@ -262,7 +250,7 @@ function validateForm(): null | string {
   if (!form.name.trim()) return '请输入订阅名称';
   // DISCOVER 模式库范围由 agent 运行时自选，kb_ids 可留空；FIXED 必须至少选一个
   if (form.kbScopeMode !== KB_SCOPE_DISCOVER && form.kbIds.length === 0)
-    return '定死开放范围下请至少选择一个知识库';
+    return '请至少选择一个知识库';
   if (form.exposeTypes.length === 0) return '请至少选择一种暴露方式（REST / MCP）';
   if (form.strategyMode === STRATEGY_FIXED) {
     const s = form.strategy;
@@ -317,18 +305,7 @@ async function onSubmit() {
   }
 }
 
-// ==================== 三、启停 / 删除 ====================
-async function onToggleStatus(row: KbSubResp) {
-  const next: KbSubStatus = row.status === 'ACTIVE' ? 'REVOKED' : 'ACTIVE';
-  try {
-    await SetKbSubStatus(row.id, next);
-    message.success(next === 'ACTIVE' ? '已启用' : '已停用（token 立即对外失效）');
-    await loadList();
-  } catch (error: any) {
-    message.error(error?.message || '状态更新失败');
-  }
-}
-
+// ==================== 三、删除 ====================
 async function onDelete(row: KbSubResp) {
   try {
     await DeleteKbSub(row.id);
@@ -431,13 +408,6 @@ onMounted(() => {
             allow-clear
             @press-enter="resetFilter"
           />
-          <Select
-            v-model:value="filter.status"
-            :options="statusOptions"
-            placeholder="按状态筛选"
-            style="min-width: 120px"
-            allow-clear
-          />
           <Button :loading="loading" @click="loadList">
             <template #icon><SearchOutlined /></template>
             查询
@@ -463,7 +433,7 @@ onMounted(() => {
         :pagination="pagination"
         row-key="id"
         size="small"
-        :scroll="{ x: 1360, y: 460 }"
+        :scroll="{ x: 1270, y: 460 }"
         @change="onTableChange"
       >
         <template #bodyCell="{ column, record }">
@@ -504,11 +474,6 @@ onMounted(() => {
           <template v-else-if="column.key === 'rateLimit'">
             {{ record.rateLimit > 0 ? record.rateLimit : '不限' }}
           </template>
-          <template v-else-if="column.key === 'status'">
-            <Tag :color="KBSUB_STATUS_COLORS[record.status] || 'default'">
-              {{ KBSUB_STATUS_LABELS[record.status] || record.status }}
-            </Tag>
-          </template>
           <template v-else-if="column.key === 'lastUsedTime'">
             {{ record.lastUsedTime || '—' }}
           </template>
@@ -525,17 +490,6 @@ onMounted(() => {
               >
                 编辑
               </Button>
-              <Popconfirm
-                v-if="canEdit"
-                :title="record.status === 'ACTIVE' ? '停用后该 token 立即对外失效，确定？' : '重新启用该订阅？'"
-                ok-text="确定"
-                cancel-text="取消"
-                @confirm="onToggleStatus(record)"
-              >
-                <Button size="small" type="link">
-                  {{ record.status === 'ACTIVE' ? '停用' : '启用' }}
-                </Button>
-              </Popconfirm>
               <Popconfirm
                 v-if="canDelete"
                 title="删除订阅？token 将立即失效且不可恢复"
@@ -561,77 +515,96 @@ onMounted(() => {
       @ok="onSubmit"
     >
       <div class="sub-form">
-        <div class="form-grid">
-          <div class="form-item item-half">
-            <span class="form-label">订阅名称 <b class="req">*</b></span>
-            <Input v-model:value="form.name" :maxlength="128" placeholder="唯一标识" />
-          </div>
-          <div class="form-item item-half">
-            <span class="form-label">每分钟限流（0=不限）</span>
-            <InputNumber v-model:value="form.rateLimit" :min="0" :max="100000" class="grow" />
-          </div>
-          <div class="form-item item-full">
-            <span class="form-label">备注</span>
-            <Textarea
-              v-model:value="form.description"
-              :rows="2"
-              :maxlength="500"
-              placeholder="这套订阅对外提供什么能力（选填）"
-            />
-          </div>
-          <div class="form-item item-full">
-            <span class="form-label">知识库范围</span>
-            <Radio.Group
-              v-model:value="form.kbScopeMode"
-              :options="KB_SCOPE_OPTIONS"
-              option-type="button"
-              button-style="solid"
-            />
-          </div>
-          <div class="form-item item-full">
-            <span class="form-label">
-              开放的知识库
-              <b v-if="form.kbScopeMode !== KB_SCOPE_DISCOVER" class="req">*</b>
-            </span>
-            <Select
-              v-model:value="form.kbIds"
-              mode="multiple"
-              :options="kbSelectOptions"
-              :placeholder="
-                form.kbScopeMode === KB_SCOPE_DISCOVER
-                  ? '选填：作为 agent 的默认提示，agent 仍可在你可见库内自选'
-                  : '仅可选你有使用权限的知识库'
-              "
-              class="grow"
-              show-search
-              option-filter-prop="label"
-            />
-            <div v-if="form.kbScopeMode === KB_SCOPE_DISCOVER" class="scope-hint">
-              Agent 自选模式：外部 agent 先用 MCP 工具 list_knowledge_bases 拿到你有权限的
-              知识库（名称 + 用途边界），检索时自己传 kb_ids 指定范围，不再被这里勾选的库定死。
+        <!-- 基础信息 -->
+        <section class="form-section">
+          <div class="section-heading">
+            <div>
+              <div class="section-title">基础信息</div>
+              <div class="section-description">订阅名称与对外调用的每分钟限流</div>
             </div>
           </div>
-          <div class="form-item item-half">
-            <span class="form-label">暴露方式 <b class="req">*</b></span>
-            <Checkbox.Group v-model:value="form.exposeTypes" :options="EXPOSE_OPTIONS" />
+          <div class="form-grid">
+            <div class="form-item item-half">
+              <span class="form-label">订阅名称 <b class="req">*</b></span>
+              <Input v-model:value="form.name" :maxlength="128" placeholder="唯一标识" />
+            </div>
+            <div class="form-item item-half">
+              <span class="form-label">每分钟限流（0=不限）</span>
+              <InputNumber v-model:value="form.rateLimit" :min="0" :max="100000" class="grow" />
+            </div>
+            <div class="form-item item-full">
+              <span class="form-label">备注</span>
+              <Textarea
+                v-model:value="form.description"
+                :rows="2"
+                :maxlength="500"
+                placeholder="这套订阅对外提供什么能力（选填）"
+              />
+            </div>
           </div>
-          <div class="form-item item-half">
-            <span class="form-label">策略模式</span>
-            <Radio.Group
-              v-model:value="form.strategyMode"
-              :options="STRATEGY_MODE_OPTIONS"
-              option-type="button"
-              button-style="solid"
-            />
+        </section>
+
+        <!-- 知识库范围与暴露 -->
+        <section class="form-section">
+          <div class="section-heading">
+            <div>
+              <div class="section-title">知识库范围与暴露</div>
+              <div class="section-description">
+                指定知识库=只开放勾选的库；Agent 自选=由 agent 检索时自行限定范围
+              </div>
+            </div>
           </div>
-        </div>
+          <div class="form-grid">
+            <div class="form-item item-full">
+              <span class="form-label">知识库范围</span>
+              <Radio.Group v-model:value="form.kbScopeMode" :options="KB_SCOPE_OPTIONS" />
+            </div>
+            <div v-if="form.kbScopeMode === KB_SCOPE_FIXED" class="form-item item-full">
+              <span class="form-label">开放的知识库 <b class="req">*</b></span>
+              <Select
+                v-model:value="form.kbIds"
+                mode="multiple"
+                :options="kbSelectOptions"
+                placeholder="仅可选你有使用权限的知识库"
+                class="grow"
+                show-search
+                option-filter-prop="label"
+              />
+            </div>
+            <div v-else class="form-item item-full">
+              <div class="scope-hint">
+                Agent 自选：外部 agent 先用 list_knowledge_bases 拿到你有权限的知识库
+                （名称 + 用途边界），检索时自行传 kb_ids 限定范围（始终不会超出你的可见库）。
+              </div>
+            </div>
+            <div class="form-item item-full">
+              <span class="form-label">暴露方式 <b class="req">*</b></span>
+              <Checkbox.Group v-model:value="form.exposeTypes" :options="EXPOSE_OPTIONS" />
+            </div>
+          </div>
+        </section>
+
+        <!-- 检索策略 -->
+        <section class="form-section">
+          <div class="section-heading">
+            <div>
+              <div class="section-title">检索策略</div>
+              <div class="section-description">召回与图谱增强的默认参数</div>
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="form-item item-full">
+              <span class="form-label">策略模式</span>
+              <Radio.Group v-model:value="form.strategyMode" :options="STRATEGY_MODE_OPTIONS" />
+            </div>
+          </div>
 
         <div class="strategy-tip">
           <Alert
             v-if="form.strategyMode === STRATEGY_FIXED"
             type="info"
             show-icon
-            message="固定策略：以下参数写死在订阅里，调用方无法覆盖。"
+            message="固定策略：以下参数固化在订阅中，调用方无法覆盖。"
           />
           <Alert
             v-else
@@ -741,6 +714,7 @@ onMounted(() => {
             </div>
           </template>
         </div>
+        </section>
       </div>
     </Modal>
 
@@ -756,13 +730,10 @@ onMounted(() => {
           <h3>{{ detail.name }}</h3>
           <p class="detail-sub">
             {{ detail.description || '（无备注）' }}
-            <Tag :color="KBSUB_STATUS_COLORS[detail.status] || 'default'" class="ml-2">
-              {{ KBSUB_STATUS_LABELS[detail.status] || detail.status }}
-            </Tag>
           </p>
           <div class="detail-meta">
             <div><span>策略模式</span><strong>{{ detail.strategyMode === 'FIXED' ? '固定策略' : '自定义传参' }}</strong></div>
-            <div><span>知识库范围</span><strong>{{ detail.kbScopeMode === 'DISCOVER' ? 'Agent 自选' : '定死开放' }}</strong></div>
+            <div><span>知识库范围</span><strong>{{ detail.kbScopeMode === 'DISCOVER' ? 'Agent 自选' : '指定知识库' }}</strong></div>
             <div><span>限流/次分</span><strong>{{ detail.rateLimit > 0 ? detail.rateLimit : '不限' }}</strong></div>
             <div><span>累计调用</span><strong>{{ detail.totalCalls }}</strong></div>
           </div>
@@ -872,6 +843,36 @@ onMounted(() => {
   font-size: 12px;
   line-height: 1.6;
   margin-top: 4px;
+}
+
+.sub-form .form-section {
+  padding: 16px 18px 6px;
+  background: var(--component-background, #fff);
+  border: 1px solid var(--app-ui-section-border, #d9dce3);
+  border-radius: 10px;
+  box-shadow: var(--app-ui-section-shadow, 0 1px 2px rgb(15 23 42 / 6%));
+}
+
+.sub-form .form-section + .form-section {
+  margin-top: 14px;
+}
+
+.section-heading {
+  margin-bottom: 14px;
+}
+
+.section-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
+  color: var(--text-color, #1f2329);
+}
+
+.section-description {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-color-secondary, #8a8f99);
 }
 
 .sub-form .form-grid {

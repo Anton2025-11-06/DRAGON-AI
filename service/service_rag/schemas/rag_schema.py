@@ -703,7 +703,7 @@ class KbSubSaveReq(CamelModel):
     name: str = Field(..., min_length=1, max_length=128, description="订阅名称")
     description: Optional[str] = Field(None, max_length=500, description="备注")
     kb_ids: list[int] = Field(default_factory=list, description="开放的知识库 id 列表")
-    kb_scope_mode: str = Field("FIXED", description="FIXED=定死开放范围 / DISCOVER=agent 自选范围")
+    kb_scope_mode: str = Field("FIXED", description="FIXED=指定知识库 / DISCOVER=Agent 自选范围")
     expose_types: list[str] = Field(default_factory=lambda: ["REST"],
                                    description="暴露方式 [REST,MCP]")
     strategy_mode: str = Field("FIXED", description="FIXED=固定策略 / CUSTOM=允许调用方传参")
@@ -716,12 +716,6 @@ class KbSubPageReq(PageReq):
 
     name: Optional[str] = Field(None, max_length=128, description="名称模糊匹配")
     status: Optional[str] = Field(None, description="ACTIVE/REVOKED")
-
-
-class KbSubStatusReq(CamelModel):
-    """启停订阅（token 不过期，只靠 ACTIVE/REVOKED 收放）。"""
-
-    status: str = Field(..., description="ACTIVE/REVOKED")
 
 
 class KbSubRetrieveReq(CamelModel):
@@ -810,6 +804,6 @@ __all__ = [
     "GraphQueryReq", "GraphBuildReq", "GraphNodeResp", "GraphEdgeResp", "GraphResp",
     "EvalPairReq", "EvalRunCreateReq", "EvalRunPageReq", "EvalItemResp", "EvalRunResp",
     "RuntimeConfigResp",
-    "KbSubStrategyReq", "KbSubSaveReq", "KbSubPageReq", "KbSubStatusReq",
+    "KbSubStrategyReq", "KbSubSaveReq", "KbSubPageReq",
     "KbSubRetrieveReq", "KbSubResp", "KbSubCreateResp", "KbSubKbResp",
 ]

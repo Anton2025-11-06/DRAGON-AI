@@ -16,7 +16,7 @@ from fastapi import APIRouter, Request
 from common.common_entity.response_schema import ApiResponse
 from common.common_permission.permission import get_login_user, has_permission
 from service.service_rag.schemas.rag_schema import (
-    KbSubPageReq, KbSubRetrieveReq, KbSubSaveReq, KbSubStatusReq,
+    KbSubPageReq, KbSubRetrieveReq, KbSubSaveReq,
 )
 from service.service_rag.services.kb_service import KnowledgeBaseService
 from service.service_rag.services.kb_subscription_service import (
@@ -74,14 +74,6 @@ async def update(request: Request, sub_id: int, body: KbSubSaveReq):
     await KbSubscriptionService.update(
         await get_login_user(request), sub_id, body, _base_url(request))
     return ApiResponse.success(message="保存成功")
-
-
-@router.post("/{sub_id}/status", summary="启停订阅（ACTIVE/REVOKED）")
-@has_permission("ai:kb:sub:edit")
-async def update_status(request: Request, sub_id: int, body: KbSubStatusReq):
-    await KbSubscriptionService.update_status(
-        await get_login_user(request), sub_id, body.status)
-    return ApiResponse.success(message="状态已更新")
 
 
 @router.delete("/{sub_id}", summary="删除订阅（token 立即失效）")

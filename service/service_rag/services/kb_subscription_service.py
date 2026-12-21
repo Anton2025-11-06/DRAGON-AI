@@ -75,7 +75,7 @@ async def _drop_redis_config(sub_token: str) -> None:
 
 
 def _row_config(row: KbSubscription) -> dict:
-    """行 → 网关读取的那份配置（create/update/update_status 共用同一口径）。
+    """行 → 网关读取的那份配置（create/update 共用同一口径）。
 
     网关只认 status==ACTIVE 与 rateLimit(QPS)；token 不过期，故不放 expireTime。
     ownerUserId 一并给出：REST/MCP 命中后 service_rag 侧按它 load_login_user 跑 owner ACL。
@@ -157,7 +157,7 @@ class KbSubscriptionService:
         # FIXED 模式下 kb_ids 就是调用侧可用的全部范围，必须非空；
         # DISCOVER 模式不受 kb_ids 定死（可留空，调用时 agent 在 owner 可见库内自选）
         if kb_scope_mode == KB_SCOPE_FIXED and not kb_ids:
-            raise ValueError("定死开放范围模式下请至少选择一个知识库")
+            raise ValueError("指定知识库模式下请至少选择一个知识库")
         expose_types = _pick_expose(req.expose_types)
         if not expose_types:
             raise ValueError("请至少选择一种暴露方式（REST / MCP）")
@@ -255,7 +255,7 @@ class KbSubscriptionService:
             if kb_scope_mode == KB_SCOPE_FIXED and not kb_ids:
                 kb_ids = _pick_kb_ids(row.kb_ids)
             if kb_scope_mode == KB_SCOPE_FIXED and not kb_ids:
-                raise ValueError("定死开放范围模式下请至少选择一个知识库")
+                raise ValueError("指定知识库模式下请至少选择一个知识库")
             expose_types = _pick_expose(req.expose_types) or (row.expose_types or [])
             if not expose_types:
                 raise ValueError("请至少选择一种暴露方式（REST / MCP）")
@@ -296,27 +296,7 @@ class KbSubscriptionService:
                  sub_id, kb_ids, kb_scope_mode, expose_types)
         return True
 
-    # ==================== 五、启停 ====================
-    @staticmethod
-    async def update_status(login_user: dict, sub_id: int, status: str) -> bool:
-        status = str(status or "").strip().upper()
-        if status == "DISABLED":  # 兼容旧前端「禁用」语义
-            status = "REVOKED"
-        if status not in ("ACTIVE", "REVOKED"):
-            raise ValueError("非法状态：仅支持 ACTIVE/REVOKED")
-        async with mysql_client.get_session() as session:
-            row = await KbSubscriptionService._require(
-                session, login_user, int(sub_id), "修改")
-            await session.execute(update(KbSubscription).where(
-                KbSubscription.id == sub_id).values(
-                status=status, update_by=int(login_user.get("user_id") or 0)))
-            await session.commit()
-            fresh = await session.get(KbSubscription, sub_id)
-            await _sync_redis_config(fresh.sub_token, _row_config(fresh))
-        log.info("知识订阅状态变更: id={} status={}", sub_id, status)
-        return True
-
-    # ==================== 六、删除 ====================
+    # ==================== 五、删除 ====================
     @staticmethod
     async def delete(login_user: dict, sub_id: int) -> bool:
         """软删订阅并清 Redis（token 立即对网关失效）。"""
@@ -331,7 +311,7 @@ class KbSubscriptionService:
         log.info("知识订阅已删除: id={} token={}...", sub_id, row.sub_token[:12])
         return True
 
-    # ==================== 七、调用侧检索（REST/MCP 共用这一颗） ====================
+    # ==================== 六、调用侧检索（REST/MCP 共用这一颗） ====================
     @staticmethod
     async def retrieve(sub_token: str, req: KbSubRetrieveReq) -> dict:
         """凭 sub_token 检索：MySQL 取订阅行 → load_login_user(owner) 跑 owner 实时 ACL → 按策略组装 search_detail。
@@ -409,7 +389,7 @@ class KbSubscriptionService:
         return {"query": req.query or None, "total": len(hits), "hits": hits,
                 "kbIds": effective, "warnings": list(warnings or [])}
 
-    # ==================== 七-b、调用侧知识库发现（MCP tool / REST discovery 共用） ====================
+    # ==================== 六-b、调用侧知识库发现（MCP tool / REST discovery 共用） ====================
     @staticmethod
     async def discover(sub_token: str) -> list[dict]:
         """凭 sub_token 列出「本次可检索的知识库」：id + 名称 + 用途边界（description）。

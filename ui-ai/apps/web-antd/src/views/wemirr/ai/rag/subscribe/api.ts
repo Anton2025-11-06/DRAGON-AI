@@ -19,18 +19,6 @@ const SUB_BASE = `${BASE}/kb-subscription`;
 
 // ==================== 枚举（与 kb_subscription_service.py 常量对账） ====================
 
-/** 订阅启停态：token 不过期，只靠 status 收放 */
-export type KbSubStatus = 'ACTIVE' | 'REVOKED';
-export const KBSUB_STATUS_ALL: KbSubStatus[] = ['ACTIVE', 'REVOKED'];
-export const KBSUB_STATUS_LABELS: Record<string, string> = {
-  ACTIVE: '启用中',
-  REVOKED: '已停用',
-};
-export const KBSUB_STATUS_COLORS: Record<string, string> = {
-  ACTIVE: 'success',
-  REVOKED: 'default',
-};
-
 /** 暴露方式：REST 走 POST 接口；MCP 走 SSE + Streamable HTTP 两种远程传输 */
 export const EXPOSE_REST = 'REST';
 export const EXPOSE_MCP = 'MCP';
@@ -49,15 +37,15 @@ export const STRATEGY_MODE_OPTIONS = [
 
 /**
  * 知识库范围模式（与 kb_subscription_service.py KB_SCOPE_* 对账）：
- * - FIXED：定死开放范围，agent 只能在订阅勾选的 kb_ids 内检索（可收窄）；
- * - DISCOVER：agent 自选范围，不受 kb_ids 定死——先用 MCP list_knowledge_bases 拿有权
+ * - FIXED（指定知识库）：只开放订阅勾选的库，agent 只能在这些库内检索（可收窄）；
+ * - DISCOVER（Agent 自选）：不预先限定范围——agent 先用 list_knowledge_bases 拿到有权
  *   知识库列表（名称+用途边界），检索时自己传 kb_ids 指定范围（仍受 owner 实时 ACL 兼底）。
  */
 export const KB_SCOPE_FIXED = 'FIXED';
 export const KB_SCOPE_DISCOVER = 'DISCOVER';
 export const KB_SCOPE_OPTIONS = [
-  { label: '定死开放范围（只能搜勾选的库）', value: KB_SCOPE_FIXED },
-  { label: 'Agent 自选范围（列库后自己传 kb_ids）', value: KB_SCOPE_DISCOVER },
+  { label: '指定知识库', value: KB_SCOPE_FIXED },
+  { label: 'Agent 自选', value: KB_SCOPE_DISCOVER },
 ];
 
 /** 检索模式下拉（与 doc/api RETRIEVE_MODES_ALL 同清单） */
@@ -164,10 +152,6 @@ export const CreateKbSub = (data: KbSubSaveReq) =>
 /** 修改订阅（token 不变） */
 export const UpdateKbSub = (subId: number, data: KbSubSaveReq) =>
   defHttp.put<boolean>(`${SUB_BASE}/${subId}`, data);
-
-/** 启停订阅（ACTIVE/REVOKED） */
-export const SetKbSubStatus = (subId: number, status: KbSubStatus) =>
-  defHttp.post<boolean>(`${SUB_BASE}/${subId}/status`, { status });
 
 /** 删除订阅（token 立即失效） */
 export const DeleteKbSub = (subId: number) =>
