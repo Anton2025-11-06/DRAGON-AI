@@ -679,9 +679,13 @@ class KbSubStrategyReq(CamelModel):
     top_k: Optional[int] = Field(None, ge=1, le=100, description="召回条数")
     score_threshold: Optional[float] = Field(None, ge=0, le=1, description="相似度阈值")
     vector_weight: Optional[float] = Field(None, ge=0, le=1, description="混合检索里向量路权重")
-    rerank: Optional[bool] = Field(None, description="是否重排")
+    rerank: Optional[bool] = Field(
+        None, description="重排开关（开了必须同时选重排模型）。固定策略=强制启用；"
+                          "自定义传参=把 rerank 开放给调用方，是否启用由 agent 决定")
     rerank_model_id: Optional[int] = Field(None, ge=0, description="重排模型 id，0=不启用")
-    with_graph: Optional[bool] = Field(False, description="是否开启图谱增强召回（仅 doc 型）")
+    with_graph: Optional[bool] = Field(
+        False, description="图谱增强开关（开了必须同时选对话模型，仅 doc 型生效）。"
+                           "语义同 rerank：固定=强制启用，自定义=开放给 agent 决定")
     graph_depth: Optional[int] = Field(None, ge=1, le=4, description="图谱邻域深度（默认 2，上限 4）")
     graph_scale: Optional[int] = Field(None, ge=1, le=100, description="图谱每路召回规模（默认 10，上限 100）")
     graph_source_chunks: Optional[bool] = Field(False, description="图谱一路是否回捞原文切片")
@@ -694,10 +698,12 @@ class KbSubSaveReq(CamelModel):
     - kb_ids：开放的知识库范围（必须是订阅人 ACTION_USE 可见的库，创建/修改时校验）；
       kb_scope_mode=FIXED 时必填（这份就是调用侧可用的全部范围）；
       kb_scope_mode=DISCOVER 时可留空（调用时由 agent 在 owner 可见库内自选）；
-    - kb_scope_mode：FIXED=定死开放范围（限定在 kb_ids）；DISCOVER=agent 自选（不受 kb_ids 定死）；
+    - kb_scope_mode：FIXED=指定知识库（调用侧只能在这批库里检）；DISCOVER=Agent 自选（不受 kb_ids 定死）；
     - expose_types：暴露方式子集，取值 REST / MCP（至少选一个）；
-    - strategy_mode：FIXED=订阅里配死策略；CUSTOM=允许调用方传参覆盖；
-    - strategy：FIXED 时必填（这份就是调用侧用的参数），CUSTOM 时作为「调用方没传时的默认」。
+    - strategy_mode：FIXED=固定策略（策略全在订阅里）；CUSTOM=自定义传参（允许调用方覆盖）；
+    - strategy：FIXED 时这份就是调用侧生效的参数；CUSTOM 时作为「调用方没传时的默认」。
+      其中 rerank / with_graph 两颗开关还决定「这项能力开不开放给调用方」：只有一直开着
+      才会对外暴露同名入参（由 agent 逐次决定是否启用）；没开的调用侧无权现场打开。
     """
 
     name: str = Field(..., min_length=1, max_length=128, description="订阅名称")
@@ -731,12 +737,19 @@ class KbSubRetrieveReq(CamelModel):
     top_k: Optional[int] = Field(None, ge=1, le=100, description="召回条数（CUSTOM 才可覆盖）")
     score_threshold: Optional[float] = Field(None, ge=0, le=1, description="相似度阈值")
     retrieval_mode: Optional[str] = Field(None, description="VECTOR/KEYWORD/HYBRID")
+    vector_weight: Optional[float] = Field(None, ge=0, le=1, description="向量路权重（HYBRID 下生效）")
+    rerank: Optional[bool] = Field(
+        None, description="本次要不要重排：仅订阅配了重排且策略为 CUSTOM 时可覆盖，"
+                           "不传=沿用订阅（启用）；订阅没开重排时传了也无害（不启用）")
     kb_ids: Optional[list[int]] = Field(
         None, description="本次限定的库：FIXED 必须在订阅开放范围内；"
                           "DISCOVER 在 owner 可见库内自选（不传则搜全部授权域）")
-    with_graph: Optional[bool] = Field(None, description="图谱增强开关")
+    with_graph: Optional[bool] = Field(
+        None, description="本次要不要走图谱增强：仅订阅开了图谱且策略为 CUSTOM 时可覆盖，"
+                          "不传=沿用订阅（启用）")
     graph_depth: Optional[int] = Field(None, ge=1, le=4, description="图谱邻域深度")
     graph_scale: Optional[int] = Field(None, ge=1, le=100, description="图谱每路召回规模")
+    graph_source_chunks: Optional[bool] = Field(None, description="图谱召回是否反查原文片段")
     metadata_filters: Optional[list[dict]] = Field(None, description="元数据过滤（CUSTOM 专用）")
 
 

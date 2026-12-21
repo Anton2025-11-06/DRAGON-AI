@@ -246,18 +246,35 @@ async function openEdit(row: KbSubResp) {
   }
 }
 
+/**
+ * 开关的三态语义（页面必须说清，不然用户会以为“开了就是对外能用”）：
+ * 关掉 = 这项能力完全关（调用方无权现场打开）；固定策略下开了 = 强制启用；
+ * 自定义传参下开了 = 把开关本身开放出去，要不要启用由 agent 逐次定。
+ */
+function capNote(on: boolean | undefined, label: string, keys: string) {
+  if (!on) return `未开启：调用方也无法现场${label}`;
+  if (form.strategyMode === STRATEGY_FIXED)
+    return `固定策略：调用时强制${label}，调用方不能关`;
+  return `自定义传参：已把 ${keys} 开放给调用方，本次要不要${label}由 agent 定（不传=${label}）`;
+}
+
+const rerankCapNote = computed(() =>
+  capNote(form.strategy.rerank, '重排', 'rerank'));
+const graphCapNote = computed(() =>
+  capNote(form.strategy.with_graph, '走图谱增强', 'with_graph/graph_depth/graph_scale/graph_source_chunks'));
+
 function validateForm(): null | string {
   if (!form.name.trim()) return '请输入订阅名称';
   // DISCOVER 模式库范围由 agent 运行时自选，kb_ids 可留空；FIXED 必须至少选一个
   if (form.kbScopeMode !== KB_SCOPE_DISCOVER && form.kbIds.length === 0)
     return '请至少选择一个知识库';
   if (form.exposeTypes.length === 0) return '请至少选择一种暴露方式（REST / MCP）';
-  if (form.strategyMode === STRATEGY_FIXED) {
-    const s = form.strategy;
-    if (!s.top_k) return '固定策略必须配置召回条数（TopK）';
-    if (s.with_graph && !s.chat_model_id)
-      return '固定策略开启图谱增强时必须选择对话模型';
-  }
+  const s = form.strategy;
+  if (form.strategyMode === STRATEGY_FIXED && !s.top_k)
+    return '固定策略必须配置召回条数（TopK）';
+  // 能力开关的配套模型：不分策略模式，开了就必须选（后端 _check_strategy_caps 同口径）
+  if (s.rerank && !s.rerank_model_id) return '开启重排后必须选择重排模型';
+  if (s.with_graph && !s.chat_model_id) return '开启图谱增强后必须选择对话模型';
   return null;
 }
 
@@ -348,14 +365,50 @@ async function copyText(text?: null | string) {
   }
 }
 
+/**
+ * 该订阅实际对外开放的调用入参（REST 与 MCP 同口径，后端见
+ * kb_subscription_service.retrieve 的 resolve + mcp_server._allowed_params）。
+ * 两个开关各管一段：kb_ids 只看知识库范围（Agent 自选才给），策略类入参只看
+ * 检索策略（自定义传参才给），所以固定策略 + Agent 自选 时仍然可以传 kb_ids。
+ */
+const callableParams = computed(() => {
+  const d = detail.value;
+  if (!d) return [] as string[];
+  const list = ['query'];
+  if (d.kbScopeMode === KB_SCOPE_DISCOVER) list.push('kb_ids');
+  if (d.strategyMode === STRATEGY_CUSTOM) {
+    list.push('retrieval_mode', 'top_k', 'score_threshold', 'vector_weight');
+    // 能力开关本身也开放：订阅里开了才给，agent 逐次决定要不要启用
+    if (d.strategy?.rerank) list.push('rerank');
+    if (d.strategy?.with_graph) {
+      list.push('with_graph', 'graph_depth', 'graph_scale', 'graph_source_chunks');
+    }
+  }
+  return list;
+});
+
+const callableParamsHint = computed(() => {
+  const d = detail.value;
+  if (!d) return '';
+  const list = callableParams.value;
+  if (d.strategyMode !== STRATEGY_CUSTOM) {
+    return `调用侧只能传 ${list.join(' / ')}（检索参数都固化在订阅里）`;
+  }
+  return `调用侧可传 ${list.join(' / ')}（越界会被夹到边界）`;
+});
+
 const restExample = computed(() => {
   const d = detail.value;
   if (!d?.restUrl) return '';
+  const allowed = callableParams.value;
+  const body: Record<string, any> = { query: '你的问题' };
+  if (allowed.includes('kb_ids')) body.kb_ids = [1, 2];
+  if (allowed.includes('top_k')) body.top_k = 5;
   return [
     `curl -X POST '${d.restUrl}' \\`,
     `  -H 'Content-Type: application/json' \\`,
     `  -H 'X-Sub-Token: ${d.subToken}' \\`,
-    `  -d '{"query":"你的问题","kb_ids":[1,2],"top_k":5}'`,
+    `  -d '${JSON.stringify(body)}'`,
   ].join('\n');
 });
 
@@ -589,7 +642,7 @@ onMounted(() => {
           <div class="section-heading">
             <div>
               <div class="section-title">检索策略</div>
-              <div class="section-description">召回与图谱增强的默认参数</div>
+              <div class="section-description">召回形态参数与两颗能力开关（重排 / 图谱增强）</div>
             </div>
           </div>
           <div class="form-grid">
@@ -604,17 +657,18 @@ onMounted(() => {
             v-if="form.strategyMode === STRATEGY_FIXED"
             type="info"
             show-icon
-            message="固定策略：以下参数固化在订阅中，调用方无法覆盖。"
+            message="固定策略：以下参数固化在订阅中，调用方无法覆盖；打开的重排/图谱增强会被强制启用。"
           />
           <Alert
             v-else
             type="warning"
             show-icon
-            message="自定义传参：以下为「调用方未传时的默认值」，调用方可在请求里覆盖形态参数。"
+            message="自定义传参：以下为调用方未传时的默认值，形态参数可被覆盖；重排/图谱增强
+            开关打开后会把开关本身也开放给调用方，本次要不要启用由 agent 自行决定。"
           />
         </div>
 
-        <!-- 检索策略（内层键 snake_case，随订阅落库） -->
+        <!-- 检索策略（内层键 snake_case，随订阅落库）：形态参数一行四列 -->
         <div class="form-grid strategy-grid">
           <div class="form-item item-quarter">
             <span class="form-label">检索模式</span>
@@ -652,38 +706,62 @@ onMounted(() => {
               class="grow"
             />
           </div>
-          <div class="form-item item-quarter">
-            <span class="form-label">重排</span>
+        </div>
+
+        <!-- 两颗能力开关各自独占一行：开关 + 语义说明 + 配套参数收在同一块里 -->
+        <div class="cap-row">
+          <div class="cap-head">
+            <Tooltip title="向量+关键词召回之后再过一遍重排模型打分">
+              <span class="cap-name">重排</span>
+            </Tooltip>
             <Switch v-model:checked="form.strategy.rerank" />
+            <span class="cap-note" :class="{ 'cap-note--off': !form.strategy.rerank }">
+              {{ rerankCapNote }}
+            </span>
           </div>
-          <div v-if="form.strategy.rerank" class="form-item item-three-quarter">
-            <span class="form-label">重排模型</span>
-            <Select
-              v-model:value="form.strategy.rerank_model_id"
-              :options="rerankModelOptions"
-              placeholder="选择重排模型"
-              class="grow"
-              show-search
-              option-filter-prop="label"
-              allow-clear
-            />
+          <div v-if="form.strategy.rerank" class="form-grid cap-body">
+            <div class="form-item item-half">
+              <span class="form-label">重排模型 <b class="req">*</b></span>
+              <Select
+                v-model:value="form.strategy.rerank_model_id"
+                :options="rerankModelOptions"
+                placeholder="选择重排模型（必选）"
+                class="grow"
+                show-search
+                option-filter-prop="label"
+                allow-clear
+              />
+              <span class="cap-subnote">
+                {{
+                  form.strategyMode === STRATEGY_CUSTOM
+                    ? '默认值；重排模型固定取订阅里这个，调用方只能决定开不开'
+                    : '调用侧只读，不会出现在对外入参里'
+                }}
+              </span>
+            </div>
           </div>
-          <div class="form-item item-quarter">
+        </div>
+
+        <div class="cap-row">
+          <div class="cap-head">
             <Tooltip title="叠加图谱检索那一路（仅文档型库生效、需已构建图谱）">
-              <span class="form-label">图谱增强</span>
+              <span class="cap-name">图谱增强</span>
             </Tooltip>
             <Switch
               v-model:checked="form.strategy.with_graph"
               :disabled="form.kbIds.length > 0 && !graphAvailable"
             />
+            <span class="cap-note" :class="{ 'cap-note--off': !form.strategy.with_graph }">
+              {{ graphCapNote }}
+            </span>
           </div>
-          <template v-if="form.strategy.with_graph">
-            <div class="form-item item-quarter">
+          <div v-if="form.strategy.with_graph" class="form-grid cap-body">
+            <div class="form-item item-half">
               <span class="form-label">对话模型 <b class="req">*</b></span>
               <Select
                 v-model:value="form.strategy.chat_model_id"
                 :options="chatModelOptions"
-                placeholder="图谱抽词/问答模型"
+                placeholder="图谱抽词/问答模型（必选）"
                 class="grow"
                 show-search
                 option-filter-prop="label"
@@ -708,11 +786,18 @@ onMounted(() => {
                 class="grow"
               />
             </div>
-            <div class="form-item item-quarter">
+            <div class="form-item item-full cap-extra">
               <span class="form-label">反查原文</span>
               <Switch v-model:checked="form.strategy.graph_source_chunks" />
+              <span class="cap-subnote">
+                {{
+                  form.strategyMode === STRATEGY_CUSTOM
+                    ? '默认值；已把 graph_source_chunks 开放给调用方逐次改'
+                    : '图谱一路是否回捞原文切片'
+                }}
+              </span>
             </div>
-          </template>
+          </div>
         </div>
         </section>
       </div>
@@ -779,7 +864,7 @@ onMounted(() => {
           </div>
           <p class="hint">
             先 GET <code>subscription-kb-list</code> 拿有权知识库（id/名称/用途边界），
-            再 POST <code>subscription-retrieve</code> 传 <code>kb_ids</code> 指定本次范围（与 MCP 同款）。
+            再 POST <code>subscription-retrieve</code> 检索（与 MCP 同款）。{{ callableParamsHint }}。
           </p>
           <pre v-if="restListExample" class="code-block">{{ restListExample }}</pre>
           <pre v-if="restExample" class="code-block">{{ restExample }}</pre>
@@ -805,8 +890,9 @@ onMounted(() => {
           </div>
           <p class="hint">
             token 优先走请求头 <code>X-Sub-Token</code>，亦可内嵌在 URL 的 <code>?token=</code>。
-            MCP 客户端暴露的工具为 <code>list_knowledge_bases</code>（列出有权知识库与用途边界）
-            与 <code>kb_search</code>（可传 <code>kb_ids</code> 自选本次检索范围）。
+            MCP 客户端暴露 <code>list_knowledge_bases</code>（列出有权知识库与用途边界）与
+            <code>kb_search</code>；<code>kb_search</code> 的工具入参按这条订阅的配置动态裁剪：
+            {{ callableParamsHint }}。
           </p>
           <pre v-if="mcpConfig" class="code-block">{{ mcpConfig }}</pre>
         </section>
@@ -887,6 +973,11 @@ onMounted(() => {
   gap: 4px;
 }
 
+/* flex-column 交叉轴默认 stretch，会把 Switch 拉成整列宽的长条；这里恢复其自身宽度 */
+.sub-form :deep(.ant-switch) {
+  align-self: flex-start;
+}
+
 .sub-form .item-half {
   grid-column: span 2;
 }
@@ -922,6 +1013,55 @@ onMounted(() => {
 
 .strategy-tip {
   margin: 12px 0;
+}
+
+/* 能力开关行：一颗开关独占一行，配套参数紧贴在下方同一卡片里 */
+.cap-row {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid #ebedf0;
+  border-radius: 8px;
+  background: #fafbfc;
+}
+
+.cap-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cap-name {
+  min-width: 56px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #333;
+  cursor: help;
+}
+
+.cap-note {
+  font-size: 12px;
+  line-height: 18px;
+  color: #1677ff;
+}
+
+.cap-note--off {
+  color: #999;
+}
+
+.cap-body {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed #e5e7eb;
+}
+
+.cap-subnote {
+  font-size: 12px;
+  line-height: 18px;
+  color: #999;
+}
+
+.cap-extra {
+  align-items: flex-start;
 }
 
 .detail-block {

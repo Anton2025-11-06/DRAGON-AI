@@ -131,6 +131,18 @@ def _check_scope_mode(raw: Any) -> str:
     return code
 
 
+def _check_strategy_caps(strategy: dict) -> None:
+    """能力开关的配套校验（新建/修改共用，不分策略模式）。
+
+    开关开了就必须把配套模型选好：重排没模型等于白开，图谱没对话模型则是要到检索时才报错，
+    用户在页面上勾完根本感知不到，所以存的时候就拒绝。
+    """
+    if strategy.get("rerank") and not int(strategy.get("rerank_model_id") or 0):
+        raise ValueError("开启重排后必须选择重排模型")
+    if strategy.get("with_graph") and not int(strategy.get("chat_model_id") or 0):
+        raise ValueError("开启图谱增强后必须选择对话模型（图谱抽词/问答要用）")
+
+
 def _norm_scope_mode(raw: Any) -> str:
     """读取时归一（老行可能是 NULL / 脏值，一律当 FIXED，不给越权面）。"""
     code = str(raw or KB_SCOPE_FIXED).strip().upper()
@@ -167,6 +179,7 @@ class KbSubscriptionService:
         strategy = _norm_strategy(req.strategy.dump() if req.strategy else {})
         if strategy_mode == STRATEGY_FIXED and not strategy:
             raise ValueError("固定策略模式必须配置检索策略参数")
+        _check_strategy_caps(strategy)
 
         user_id = int(login_user.get("user_id") or 0)
         dept_id = int(login_user.get("dept_id") or 0)
@@ -268,6 +281,7 @@ class KbSubscriptionService:
                 strategy = _norm_strategy(row.strategy)
             if strategy_mode == STRATEGY_FIXED and not strategy:
                 raise ValueError("固定策略模式必须配置检索策略参数")
+            _check_strategy_caps(strategy)
             if name != row.name and (await session.execute(select(KbSubscription.id).where(
                     KbSubscription.name == name,
                     KbSubscription.created_by == row.created_by,
@@ -365,7 +379,18 @@ class KbSubscriptionService:
                 return strat.get(key)
             return caller if caller is not None else strat.get(key)
 
-        with_graph = bool(resolve("with_graph", req.with_graph))
+        def resolve_gate(key: str, caller: Any) -> bool:
+            """能力开关（重排 / 图谱增强）：订阅没开这项能力，调用方就无权现场打开。
+
+            固定策略一律按订阅值；自定义传参下调用方不传=沿用订阅（启用），传了才覆盖。
+            配套模型 id 始终取订阅里的（_check_strategy_caps 已保证开关开了就有模型）。
+            """
+            if fixed or not strat.get(key):
+                return bool(strat.get(key))
+            return bool(caller) if caller is not None else True
+
+        rerank = resolve_gate("rerank", req.rerank)
+        with_graph = resolve_gate("with_graph", req.with_graph)
         if with_graph and not int(resolve("chat_model_id", None) or 0):
             raise ValueError("订阅开启了图谱增强但未配置对话模型，请在订阅策略里选择对话模型")
 
@@ -374,14 +399,14 @@ class KbSubscriptionService:
             top_k=int(resolve("top_k", req.top_k) or 0),
             score_threshold=resolve("score_threshold", req.score_threshold),
             retrieval_mode=resolve("retrieval_mode", req.retrieval_mode),
-            vector_weight=resolve("vector_weight", None),
-            rerank=resolve("rerank", None),
+            vector_weight=resolve("vector_weight", req.vector_weight),
+            rerank=rerank,
             rerank_model_id=int(resolve("rerank_model_id", None) or 0),
             with_graph=with_graph,
             chat_model_id=int(resolve("chat_model_id", None) or 0),
             graph_depth=resolve("graph_depth", req.graph_depth),
             graph_scale=resolve("graph_scale", req.graph_scale),
-            graph_source_chunks=bool(resolve("graph_source_chunks", False)),
+            graph_source_chunks=bool(resolve("graph_source_chunks", req.graph_source_chunks)),
             metadata_filters=None if fixed else (req.metadata_filters or None),
             authorized_kb_ids=None)
 
@@ -426,6 +451,32 @@ class KbSubscriptionService:
             kb_id=r.kb_id, name=r.kb_name, description=r.description,
             kb_type=r.kb_type, doc_count=int(r.doc_count or 0),
             graph_enabled=bool(r.graph_enabled)).dump() for r in rows]
+
+    # ==================== 六-c、MCP 工具 schema 画像（按订阅配置动态决入参） ====================
+    @staticmethod
+    async def tool_profile(sub_token: str) -> Optional[dict]:
+        """给 MCP list_tools 用：回当前 token 对应订阅的入参开关（拿不到回 None）。
+
+        只回“形状”不回数据：kb_scope_mode 决定要不要暴露 kb_ids，strategy_mode
+        决定要不要暴露检索策略参数；strategy.rerank / strategy.with_graph 是两颗能力
+        开关，开了才把开关本身（rerank / with_graph）连同配套参数一起开放给调用方。
+        """
+        token = str(sub_token or "").strip()
+        if not token:
+            return None
+        async with mysql_client.get_session() as session:
+            row = (await session.execute(select(KbSubscription).where(
+                KbSubscription.sub_token == token,
+                KbSubscription.is_deleted == 0))).scalar_one_or_none()
+        if not row:
+            return None
+        strat = _norm_strategy(row.strategy)
+        return {
+            "kb_scope_mode": _norm_scope_mode(row.kb_scope_mode),
+            "strategy_mode": str(row.strategy_mode or STRATEGY_FIXED).strip().upper(),
+            "with_graph": bool(strat.get("with_graph")),
+            "rerank": bool(strat.get("rerank")),
+        }
 
     @staticmethod
     async def _touch_usage(sub_id: int) -> None:
