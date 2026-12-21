@@ -155,6 +155,23 @@ def _wrap_child(child_app: Any):
 
 # ==================== 挂载 + 生命周期 ====================
 
+def _transport_security_kwargs() -> dict:
+    """关掉 MCP SDK 的 DNS-rebinding 防护（否则经网关转发过来的公网 Host 会被判 421）。
+
+    SDK 的 sse_app()/streamable_http_app() 在 host=127.0.0.1 默认会自动启用防护，
+    allowed_hosts 只放行 localhost，经 nginx/网关后 Host 变成公网地址 → 直接 421
+    Invalid Host header。本服务已在网关做了 sub_token 鉴权 + 下游 owner ACL，这层防护多余。
+    旧版 SDK 无 transport_security 入参/类，拿不到时回退空 kwargs（不影响挂载）。
+    """
+    try:
+        from mcp.server.transport_security import TransportSecuritySettings
+        return {"transport_security": TransportSecuritySettings(
+            enable_dns_rebinding_protection=False)}
+    except Exception as e:  # noqa: BLE001
+        log.warning("未能关闭 MCP DNS-rebinding 防护（旧版 SDK）：{}，公网访问可能被 421 拦截", e)
+        return {}
+
+
 def mount_mcp(app) -> None:
     """在 service_rag 的 FastAPI 上挂载 SSE + Streamable 两颗子应用（幂等）。
 
@@ -167,10 +184,11 @@ def mount_mcp(app) -> None:
     # 保证 import 期调用本函数绝不会把 service_rag 拖崩。
     try:
         server = get_server()
+        sec_kwargs = _transport_security_kwargs()
         # streamable 子路设为 "/"：挂在 /mcp 下即 /mcp/（带尾斜杠才能被 Mount 匹配）
-        stream_app = server.streamable_http_app(streamable_http_path="/")
+        stream_app = server.streamable_http_app(streamable_http_path="/", **sec_kwargs)
         app.mount("/mcp", _wrap_child(stream_app))
-        sse_app = server.sse_app()
+        sse_app = server.sse_app(**sec_kwargs)
         app.mount("/mcp-sse", _wrap_child(sse_app))
         _MOUNTED = True
         log.info("知识库订阅 MCP 已挂载：/mcp/（streamable）、/mcp-sse/sse（sse）")
