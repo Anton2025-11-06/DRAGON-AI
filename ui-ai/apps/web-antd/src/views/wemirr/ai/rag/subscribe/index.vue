@@ -1,0 +1,920 @@
+<script lang="ts" setup name="RagKbSubscribe">
+/**
+ * 知识订阅页：把「本人的知识库检索能力」对外暴露成 REST / MCP，并管理这些订阅配置。
+ *
+ * 页面职责（个人资产：仅本人 + ADMIN 可见，与后端 page/_require 口径一致）：
+ * - 主区一张订阅列表（增删改查 + 启停）；
+ * - 「新建/编辑」弹窗里配：开放哪些知识库（按 use ACL 过滤）、暴露方式（REST/MCP）、
+ *   策略模式（固定策略 FIXED / 允许调用方传参 CUSTOM）与检索策略、每分钟限流；
+ * - 「详情」抽屉展示明文 token（不过期、可随时查看）与拼好的 REST / MCP 调用地址，
+ *   一键复制，并给一段可粘贴的调用示例。
+ *
+ * 真正对外暴露的调用线（POST /api/rag/subscription-retrieve 与 MCP /api/rag/mcp*）都
+ * 统一经网关鉴权限流后转发到 service_rag，本页面只负责配置，不代替第三方发起调用。
+ */
+import type { KbOption } from '../doc/api';
+import type {
+  KbSubResp,
+  KbSubSaveReq,
+  KbSubStatus,
+  KbSubStrategy,
+} from './api';
+
+import { computed, onMounted, reactive, ref } from 'vue';
+
+import { useAccess } from '@vben/access';
+
+import {
+  CopyOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SearchOutlined,
+} from '@ant-design/icons-vue';
+import {
+  Alert,
+  Button,
+  Card,
+  Checkbox,
+  Drawer,
+  Empty,
+  Input,
+  InputNumber,
+  message,
+  Modal,
+  Popconfirm,
+  Radio,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Textarea,
+  Tooltip,
+} from 'ant-design-vue';
+
+import {
+  CreateKbSub,
+  DeleteKbSub,
+  EXPOSE_MCP,
+  EXPOSE_OPTIONS,
+  EXPOSE_REST,
+  fetchChatModels,
+  fetchRerankModels,
+  KbSubDetail,
+  KbSubOptions,
+  KbSubPage,
+  KBSUB_STATUS_COLORS,
+  KBSUB_STATUS_LABELS,
+  RETRIEVE_MODE_OPTIONS,
+  SetKbSubStatus,
+  STRATEGY_CUSTOM,
+  STRATEGY_FIXED,
+  STRATEGY_MODE_OPTIONS,
+  UpdateKbSub,
+} from './api';
+
+const { hasPermission } = useAccess();
+const canList = computed(() => hasPermission('ai:kb:sub:list'));
+const canAdd = computed(() => hasPermission('ai:kb:sub:add'));
+const canEdit = computed(() => hasPermission('ai:kb:sub:edit'));
+const canDelete = computed(() => hasPermission('ai:kb:sub:delete'));
+
+// ==================== 一、列表 ====================
+const rows = ref<KbSubResp[]>([]);
+const loading = ref(false);
+const filter = reactive({ name: '', status: undefined as string | undefined });
+const pagination = reactive({ current: 1, pageSize: 10, total: 0 });
+
+const statusOptions = Object.entries(KBSUB_STATUS_LABELS).map(([value, label]) => ({
+  label,
+  value,
+}));
+
+async function loadList() {
+  if (!canList.value) return;
+  loading.value = true;
+  try {
+    const res = await KbSubPage({
+      current: pagination.current,
+      size: pagination.pageSize,
+      name: filter.name.trim() || undefined,
+      status: filter.status,
+    });
+    rows.value = res.records;
+    pagination.total = res.total;
+  } catch (error: any) {
+    message.error(error?.message || '加载订阅列表失败');
+    rows.value = [];
+  } finally {
+    loading.value = false;
+  }
+}
+
+function onTableChange(pg: any) {
+  pagination.current = pg.current;
+  pagination.pageSize = pg.pageSize;
+  loadList();
+}
+
+function resetFilter() {
+  filter.name = '';
+  filter.status = undefined;
+  pagination.current = 1;
+  loadList();
+}
+
+const columns: any[] = [
+  { title: '名称', dataIndex: 'name', key: 'name', width: 160, ellipsis: true },
+  { title: '开放知识库', dataIndex: 'kbNames', key: 'kbNames', width: 200 },
+  { title: '暴露方式', key: 'exposeTypes', width: 140 },
+  { title: '策略模式', key: 'strategyMode', width: 120 },
+  { title: '限流/次分', dataIndex: 'rateLimit', key: 'rateLimit', width: 90 },
+  { title: '状态', dataIndex: 'status', key: 'status', width: 90 },
+  { title: '调用次数', dataIndex: 'totalCalls', key: 'totalCalls', width: 90 },
+  { title: '最近调用', dataIndex: 'lastUsedTime', key: 'lastUsedTime', width: 160 },
+  { title: '创建时间', dataIndex: 'createTime', key: 'createTime', width: 160 },
+  { title: '操作', key: 'action', width: 220, fixed: 'right' },
+];
+
+// ==================== 二、新建 / 编辑 ====================
+const editOpen = ref(false);
+const editingId = ref<number | undefined>(undefined);
+const submitting = ref(false);
+const kbOptions = ref<KbOption[]>([]);
+const chatModelOptions = ref<any[]>([]);
+const rerankModelOptions = ref<any[]>([]);
+
+function emptyStrategy(): Required<Pick<KbSubStrategy, 'top_k' | 'graph_depth' | 'graph_scale'>> & KbSubStrategy {
+  return {
+    retrieval_mode: 'HYBRID',
+    top_k: 5,
+    score_threshold: undefined,
+    vector_weight: undefined,
+    rerank: false,
+    rerank_model_id: undefined,
+    with_graph: false,
+    graph_depth: 2,
+    graph_scale: 10,
+    graph_source_chunks: false,
+    chat_model_id: undefined,
+  };
+}
+
+const form = reactive<{
+  name: string;
+  description: string;
+  kbIds: number[];
+  exposeTypes: string[];
+  strategyMode: string;
+  strategy: KbSubStrategy;
+  rateLimit: number;
+}>({
+  name: '',
+  description: '',
+  kbIds: [],
+  exposeTypes: [EXPOSE_REST],
+  strategyMode: STRATEGY_FIXED,
+  strategy: emptyStrategy(),
+  rateLimit: 0,
+});
+
+const kbSelectOptions = computed(() =>
+  kbOptions.value.map((o) => ({
+    label: `${o.name}（${o.kbTypeLabel ?? o.kbType}）`,
+    value: o.id,
+  })),
+);
+
+// 开放库里是否存在 doc 型（图谱增强只对 doc 型生效，非 doc 型把图谱那一路置灰）
+const graphAvailable = computed(() =>
+  form.kbIds.some(
+    (id) => kbOptions.value.find((o) => o.id === id)?.kbType === 'doc',
+  ),
+);
+
+async function loadOptions() {
+  try {
+    kbOptions.value = await KbSubOptions();
+  } catch {
+    kbOptions.value = [];
+  }
+  try {
+    chatModelOptions.value = await fetchChatModels();
+  } catch {
+    chatModelOptions.value = [];
+  }
+  try {
+    rerankModelOptions.value = await fetchRerankModels();
+  } catch {
+    rerankModelOptions.value = [];
+  }
+}
+
+function resetForm() {
+  form.name = '';
+  form.description = '';
+  form.kbIds = [];
+  form.exposeTypes = [EXPOSE_REST];
+  form.strategyMode = STRATEGY_FIXED;
+  form.strategy = emptyStrategy();
+  form.rateLimit = 0;
+  editingId.value = undefined;
+}
+
+function openCreate() {
+  resetForm();
+  editOpen.value = true;
+}
+
+function fillFromResp(row: KbSubResp) {
+  form.name = row.name;
+  form.description = row.description ?? '';
+  form.kbIds = [...row.kbIds];
+  form.exposeTypes = [...row.exposeTypes];
+  form.strategyMode = row.strategyMode || STRATEGY_FIXED;
+  // 后端策略键是 snake_case，回填时补齐缺省，避免编辑保存把没展示的字段清掉
+  form.strategy = { ...emptyStrategy(), ...(row.strategy || {}) };
+  form.rateLimit = row.rateLimit ?? 0;
+  editingId.value = row.id;
+}
+
+async function openEdit(row: KbSubResp) {
+  try {
+    const detail = await KbSubDetail(row.id);
+    fillFromResp(detail);
+    editOpen.value = true;
+  } catch (error: any) {
+    message.error(error?.message || '加载订阅详情失败');
+  }
+}
+
+function validateForm(): null | string {
+  if (!form.name.trim()) return '请输入订阅名称';
+  if (form.kbIds.length === 0) return '请至少选择一个开放的知识库';
+  if (form.exposeTypes.length === 0) return '请至少选择一种暴露方式（REST / MCP）';
+  if (form.strategyMode === STRATEGY_FIXED) {
+    const s = form.strategy;
+    if (!s.top_k) return '固定策略必须配置召回条数（TopK）';
+    if (s.with_graph && !s.chat_model_id)
+      return '固定策略开启图谱增强时必须选择对话模型';
+  }
+  return null;
+}
+
+async function onSubmit() {
+  const err = validateForm();
+  if (err) return message.warning(err);
+  submitting.value = true;
+  try {
+    // CUSTOM 模式：策略作为「调用方没传时的默认」照发；FIXED 模式：这份就是生效参数
+    const strategy: KbSubStrategy = { ...form.strategy };
+    if (!strategy.with_graph) {
+      delete strategy.graph_depth;
+      delete strategy.graph_scale;
+      delete strategy.graph_source_chunks;
+    }
+    if (!strategy.rerank) delete strategy.rerank_model_id;
+    const payload: KbSubSaveReq = {
+      name: form.name.trim(),
+      description: form.description.trim() || undefined,
+      kbIds: form.kbIds,
+      exposeTypes: form.exposeTypes,
+      strategyMode: form.strategyMode,
+      strategy,
+      rateLimit: form.rateLimit || 0,
+    };
+    if (editingId.value) {
+      await UpdateKbSub(editingId.value, payload);
+      message.success('保存成功');
+    } else {
+      const res = await CreateKbSub(payload);
+      message.success('订阅已创建');
+      // 新建后直接把 token 与调用地址丢进详情抽屉，省得再去列表点一次
+      await loadList();
+      editOpen.value = false;
+      await openDetailById(res.id);
+      return;
+    }
+    editOpen.value = false;
+    await loadList();
+  } catch (error: any) {
+    message.error(error?.message || '保存失败');
+  } finally {
+    submitting.value = false;
+  }
+}
+
+// ==================== 三、启停 / 删除 ====================
+async function onToggleStatus(row: KbSubResp) {
+  const next: KbSubStatus = row.status === 'ACTIVE' ? 'REVOKED' : 'ACTIVE';
+  try {
+    await SetKbSubStatus(row.id, next);
+    message.success(next === 'ACTIVE' ? '已启用' : '已停用（token 立即对外失效）');
+    await loadList();
+  } catch (error: any) {
+    message.error(error?.message || '状态更新失败');
+  }
+}
+
+async function onDelete(row: KbSubResp) {
+  try {
+    await DeleteKbSub(row.id);
+    message.success('删除成功');
+    await loadList();
+  } catch (error: any) {
+    message.error(error?.message || '删除失败');
+  }
+}
+
+// ==================== 四、详情抽屉（token + 调用地址 + 示例） ====================
+const detailOpen = ref(false);
+const detailLoading = ref(false);
+const detail = ref<KbSubResp | null>(null);
+
+async function openDetailById(id: number) {
+  detailOpen.value = true;
+  detailLoading.value = true;
+  detail.value = null;
+  try {
+    detail.value = await KbSubDetail(id);
+  } catch (error: any) {
+    message.error(error?.message || '加载详情失败');
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+function openDetail(row: KbSubResp) {
+  openDetailById(row.id);
+}
+
+async function copyText(text?: null | string) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success('已复制到剪贴板');
+  } catch {
+    message.warning('复制失败，请手动选择文本复制');
+  }
+}
+
+const restExample = computed(() => {
+  const d = detail.value;
+  if (!d?.restUrl) return '';
+  return [
+    `curl -X POST '${d.restUrl}' \\`,
+    `  -H 'Content-Type: application/json' \\`,
+    `  -H 'X-Sub-Token: ${d.subToken}' \\`,
+    `  -d '{"query":"你的问题","top_k":5}'`,
+  ].join('\n');
+});
+
+const mcpConfig = computed(() => {
+  const d = detail.value;
+  const urls = d?.mcpUrls || {};
+  const items: Record<string, any> = {};
+  if (urls.streamable) {
+    items['kb-subscription'] = { url: urls.streamable };
+  } else if (urls.sse) {
+    items['kb-subscription'] = { url: urls.sse, transport: 'sse' };
+  }
+  return Object.keys(items).length
+    ? JSON.stringify({ mcpServers: items }, null, 2)
+    : '';
+});
+
+onMounted(() => {
+  loadOptions();
+  loadList();
+});
+</script>
+
+<template>
+  <div class="page-container">
+    <Alert
+      v-if="!canList"
+      type="warning"
+      show-icon
+      class="mb-2"
+      message="没有「知识订阅」的菜单权限（ai:kb:sub:list），本页不可用。"
+    />
+
+    <Card :bordered="false">
+      <template #title>
+        <Space :size="8" wrap>
+          <Input
+            v-model:value="filter.name"
+            placeholder="按名称搜索"
+            style="min-width: 180px"
+            allow-clear
+            @press-enter="resetFilter"
+          />
+          <Select
+            v-model:value="filter.status"
+            :options="statusOptions"
+            placeholder="按状态筛选"
+            style="min-width: 120px"
+            allow-clear
+          />
+          <Button :loading="loading" @click="loadList">
+            <template #icon><SearchOutlined /></template>
+            查询
+          </Button>
+          <Button @click="resetFilter">重置</Button>
+          <Button :loading="loading" @click="loadList">
+            <template #icon><ReloadOutlined /></template>
+            刷新
+          </Button>
+        </Space>
+      </template>
+      <template #extra>
+        <Button v-if="canAdd" type="primary" @click="openCreate">
+          <template #icon><PlusOutlined /></template>
+          新建订阅
+        </Button>
+      </template>
+
+      <Table
+        :columns="columns"
+        :data-source="rows"
+        :loading="loading"
+        :pagination="pagination"
+        row-key="id"
+        size="small"
+        :scroll="{ x: 1360, y: 460 }"
+        @change="onTableChange"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'kbNames'">
+            <Space :size="4" wrap>
+              <Tag v-for="(n, i) in (record.kbNames || []).slice(0, 3)" :key="i">
+                {{ n }}
+              </Tag>
+              <span v-if="(record.kbNames || []).length > 3" class="more-hint">
+                +{{ record.kbNames.length - 3 }}
+              </span>
+              <span v-if="(record.kbNames || []).length === 0">—</span>
+            </Space>
+          </template>
+          <template v-else-if="column.key === 'exposeTypes'">
+            <Space :size="4">
+              <Tag v-if="(record.exposeTypes || []).includes('REST')" color="blue">
+                REST
+              </Tag>
+              <Tag v-if="(record.exposeTypes || []).includes('MCP')" color="purple">
+                MCP
+              </Tag>
+            </Space>
+          </template>
+          <template v-else-if="column.key === 'strategyMode'">
+            <Tag :color="record.strategyMode === 'FIXED' ? 'geekblue' : 'orange'">
+              {{ record.strategyMode === 'FIXED' ? '固定策略' : '自定义传参' }}
+            </Tag>
+          </template>
+          <template v-else-if="column.key === 'rateLimit'">
+            {{ record.rateLimit > 0 ? record.rateLimit : '不限' }}
+          </template>
+          <template v-else-if="column.key === 'status'">
+            <Tag :color="KBSUB_STATUS_COLORS[record.status] || 'default'">
+              {{ KBSUB_STATUS_LABELS[record.status] || record.status }}
+            </Tag>
+          </template>
+          <template v-else-if="column.key === 'lastUsedTime'">
+            {{ record.lastUsedTime || '—' }}
+          </template>
+          <template v-else-if="column.key === 'action'">
+            <Space :size="4">
+              <Button size="small" type="link" @click="openDetail(record)">
+                详情
+              </Button>
+              <Button
+                v-if="canEdit"
+                size="small"
+                type="link"
+                @click="openEdit(record)"
+              >
+                编辑
+              </Button>
+              <Popconfirm
+                v-if="canEdit"
+                :title="record.status === 'ACTIVE' ? '停用后该 token 立即对外失效，确定？' : '重新启用该订阅？'"
+                ok-text="确定"
+                cancel-text="取消"
+                @confirm="onToggleStatus(record)"
+              >
+                <Button size="small" type="link">
+                  {{ record.status === 'ACTIVE' ? '停用' : '启用' }}
+                </Button>
+              </Popconfirm>
+              <Popconfirm
+                v-if="canDelete"
+                title="删除订阅？token 将立即失效且不可恢复"
+                ok-text="删除"
+                cancel-text="取消"
+                @confirm="onDelete(record)"
+              >
+                <Button size="small" type="link" danger>删除</Button>
+              </Popconfirm>
+            </Space>
+          </template>
+        </template>
+      </Table>
+    </Card>
+
+    <!-- 新建 / 编辑弹窗 -->
+    <Modal
+      v-model:open="editOpen"
+      :title="editingId ? '编辑订阅' : '新建订阅'"
+      width="min(920px, 96vw)"
+      :confirm-loading="submitting"
+      :body-style="{ paddingTop: '8px' }"
+      @ok="onSubmit"
+    >
+      <div class="sub-form">
+        <div class="form-grid">
+          <div class="form-item item-half">
+            <span class="form-label">订阅名称 <b class="req">*</b></span>
+            <Input v-model:value="form.name" :maxlength="128" placeholder="唯一标识" />
+          </div>
+          <div class="form-item item-half">
+            <span class="form-label">每分钟限流（0=不限）</span>
+            <InputNumber v-model:value="form.rateLimit" :min="0" :max="100000" class="grow" />
+          </div>
+          <div class="form-item item-full">
+            <span class="form-label">备注</span>
+            <Textarea
+              v-model:value="form.description"
+              :rows="2"
+              :maxlength="500"
+              placeholder="这套订阅对外提供什么能力（选填）"
+            />
+          </div>
+          <div class="form-item item-full">
+            <span class="form-label">开放的知识库 <b class="req">*</b></span>
+            <Select
+              v-model:value="form.kbIds"
+              mode="multiple"
+              :options="kbSelectOptions"
+              placeholder="仅可选你有使用权限的知识库"
+              class="grow"
+              show-search
+              option-filter-prop="label"
+            />
+          </div>
+          <div class="form-item item-half">
+            <span class="form-label">暴露方式 <b class="req">*</b></span>
+            <Checkbox.Group v-model:value="form.exposeTypes" :options="EXPOSE_OPTIONS" />
+          </div>
+          <div class="form-item item-half">
+            <span class="form-label">策略模式</span>
+            <Radio.Group
+              v-model:value="form.strategyMode"
+              :options="STRATEGY_MODE_OPTIONS"
+              option-type="button"
+              button-style="solid"
+            />
+          </div>
+        </div>
+
+        <div class="strategy-tip">
+          <Alert
+            v-if="form.strategyMode === STRATEGY_FIXED"
+            type="info"
+            show-icon
+            message="固定策略：以下参数写死在订阅里，调用方无法覆盖。"
+          />
+          <Alert
+            v-else
+            type="warning"
+            show-icon
+            message="自定义传参：以下为「调用方未传时的默认值」，调用方可在请求里覆盖形态参数。"
+          />
+        </div>
+
+        <!-- 检索策略（内层键 snake_case，随订阅落库） -->
+        <div class="form-grid strategy-grid">
+          <div class="form-item item-quarter">
+            <span class="form-label">检索模式</span>
+            <Select
+              v-model:value="form.strategy.retrieval_mode"
+              :options="RETRIEVE_MODE_OPTIONS"
+              placeholder="默认"
+              allow-clear
+              class="grow"
+            />
+          </div>
+          <div class="form-item item-quarter">
+            <span class="form-label">TopK</span>
+            <InputNumber v-model:value="form.strategy.top_k" :min="1" :max="100" class="grow" />
+          </div>
+          <div class="form-item item-quarter">
+            <span class="form-label">相似度阈值</span>
+            <InputNumber
+              v-model:value="form.strategy.score_threshold"
+              :min="0"
+              :max="1"
+              :step="0.05"
+              placeholder="默认"
+              class="grow"
+            />
+          </div>
+          <div class="form-item item-quarter">
+            <span class="form-label">向量路权重</span>
+            <InputNumber
+              v-model:value="form.strategy.vector_weight"
+              :min="0"
+              :max="1"
+              :step="0.1"
+              placeholder="默认"
+              class="grow"
+            />
+          </div>
+          <div class="form-item item-quarter">
+            <span class="form-label">重排</span>
+            <Switch v-model:checked="form.strategy.rerank" />
+          </div>
+          <div v-if="form.strategy.rerank" class="form-item item-three-quarter">
+            <span class="form-label">重排模型</span>
+            <Select
+              v-model:value="form.strategy.rerank_model_id"
+              :options="rerankModelOptions"
+              placeholder="选择重排模型"
+              class="grow"
+              show-search
+              option-filter-prop="label"
+              allow-clear
+            />
+          </div>
+          <div class="form-item item-quarter">
+            <Tooltip title="叠加图谱检索那一路（仅文档型库生效、需已构建图谱）">
+              <span class="form-label">图谱增强</span>
+            </Tooltip>
+            <Switch
+              v-model:checked="form.strategy.with_graph"
+              :disabled="form.kbIds.length > 0 && !graphAvailable"
+            />
+          </div>
+          <template v-if="form.strategy.with_graph">
+            <div class="form-item item-quarter">
+              <span class="form-label">对话模型 <b class="req">*</b></span>
+              <Select
+                v-model:value="form.strategy.chat_model_id"
+                :options="chatModelOptions"
+                placeholder="图谱抽词/问答模型"
+                class="grow"
+                show-search
+                option-filter-prop="label"
+                allow-clear
+              />
+            </div>
+            <div class="form-item item-quarter">
+              <span class="form-label">图谱深度</span>
+              <InputNumber
+                v-model:value="form.strategy.graph_depth"
+                :min="1"
+                :max="4"
+                class="grow"
+              />
+            </div>
+            <div class="form-item item-quarter">
+              <span class="form-label">图谱规模</span>
+              <InputNumber
+                v-model:value="form.strategy.graph_scale"
+                :min="1"
+                :max="100"
+                class="grow"
+              />
+            </div>
+            <div class="form-item item-quarter">
+              <span class="form-label">反查原文</span>
+              <Switch v-model:checked="form.strategy.graph_source_chunks" />
+            </div>
+          </template>
+        </div>
+      </div>
+    </Modal>
+
+    <!-- 详情抽屉：token + 调用地址 + 示例 -->
+    <Drawer
+      v-model:open="detailOpen"
+      title="订阅详情与调用方式"
+      width="min(720px, 96vw)"
+      placement="right"
+    >
+      <template v-if="detail">
+        <section class="detail-block">
+          <h3>{{ detail.name }}</h3>
+          <p class="detail-sub">
+            {{ detail.description || '（无备注）' }}
+            <Tag :color="KBSUB_STATUS_COLORS[detail.status] || 'default'" class="ml-2">
+              {{ KBSUB_STATUS_LABELS[detail.status] || detail.status }}
+            </Tag>
+          </p>
+          <div class="detail-meta">
+            <div><span>策略模式</span><strong>{{ detail.strategyMode === 'FIXED' ? '固定策略' : '自定义传参' }}</strong></div>
+            <div><span>限流/次分</span><strong>{{ detail.rateLimit > 0 ? detail.rateLimit : '不限' }}</strong></div>
+            <div><span>累计调用</span><strong>{{ detail.totalCalls }}</strong></div>
+            <div><span>创建时间</span><strong>{{ detail.createTime || '—' }}</strong></div>
+          </div>
+          <div class="kb-line">
+            <span>开放知识库：</span>
+            <Space :size="4" wrap>
+              <Tag v-for="(n, i) in detail.kbNames" :key="i">{{ n }}</Tag>
+            </Space>
+          </div>
+        </section>
+
+        <section class="detail-block">
+          <div class="field-title">订阅 Token（不过期，可随时查看）</div>
+          <div class="copy-row">
+            <Input :value="detail.subToken" readonly />
+            <Button @click="copyText(detail.subToken)">
+              <template #icon><CopyOutlined /></template>
+              复制
+            </Button>
+          </div>
+        </section>
+
+        <section v-if="detail.exposeTypes.includes('REST')" class="detail-block">
+          <div class="field-title">REST 接口（POST，token 走请求头 X-Sub-Token）</div>
+          <div class="copy-row">
+            <Input :value="detail.restUrl" readonly />
+            <Button @click="copyText(detail.restUrl)">
+              <template #icon><CopyOutlined /></template>
+              复制
+            </Button>
+          </div>
+          <pre v-if="restExample" class="code-block">{{ restExample }}</pre>
+        </section>
+
+        <section v-if="detail.exposeTypes.includes('MCP')" class="detail-block">
+          <div class="field-title">MCP 服务（SSE / Streamable HTTP，经网关转发）</div>
+          <div v-if="detail.mcpUrls?.streamable" class="copy-row">
+            <span class="url-tag">Streamable</span>
+            <Input :value="detail.mcpUrls.streamable" readonly />
+            <Button @click="copyText(detail.mcpUrls.streamable)">
+              <template #icon><CopyOutlined /></template>
+              复制
+            </Button>
+          </div>
+          <div v-if="detail.mcpUrls?.sse" class="copy-row">
+            <span class="url-tag">SSE</span>
+            <Input :value="detail.mcpUrls.sse" readonly />
+            <Button @click="copyText(detail.mcpUrls.sse)">
+              <template #icon><CopyOutlined /></template>
+              复制
+            </Button>
+          </div>
+          <p class="hint">
+            token 优先走请求头 <code>X-Sub-Token</code>，亦可内嵌在 URL 的 <code>?token=</code>。
+            MCP 客户端暴露的工具为 <code>kb_search</code>。
+          </p>
+          <pre v-if="mcpConfig" class="code-block">{{ mcpConfig }}</pre>
+        </section>
+      </template>
+      <Empty v-else-if="!detailLoading" description="没有详情数据" />
+    </Drawer>
+  </div>
+</template>
+
+<style scoped>
+.page-container {
+  padding: 12px;
+}
+
+.mb-2 {
+  margin-bottom: 8px;
+}
+
+.ml-2 {
+  margin-left: 8px;
+}
+
+.more-hint {
+  color: #999;
+  font-size: 12px;
+}
+
+.sub-form .form-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px 16px;
+}
+
+.sub-form .form-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sub-form .item-half {
+  grid-column: span 2;
+}
+
+.sub-form .item-full {
+  grid-column: span 4;
+}
+
+.sub-form .item-quarter {
+  grid-column: span 1;
+}
+
+.sub-form .item-three-quarter {
+  grid-column: span 3;
+}
+
+.strategy-grid {
+  margin-top: 8px;
+}
+
+.form-label {
+  font-size: 13px;
+  color: #555;
+}
+
+.req {
+  color: #e5484d;
+}
+
+.grow {
+  width: 100%;
+}
+
+.strategy-tip {
+  margin: 12px 0;
+}
+
+.detail-block {
+  margin-bottom: 20px;
+}
+
+.detail-block h3 {
+  margin: 0 0 4px;
+}
+
+.detail-sub {
+  color: #888;
+  margin-bottom: 12px;
+}
+
+.detail-meta {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.detail-meta > div {
+  display: flex;
+  justify-content: space-between;
+  background: #fafafa;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+.detail-meta span {
+  color: #888;
+}
+
+.kb-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.field-title {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.copy-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.url-tag {
+  min-width: 76px;
+  font-size: 12px;
+  color: #555;
+}
+
+.code-block {
+  background: #1e1e1e;
+  color: #d4d4d4;
+  padding: 12px;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.hint {
+  color: #888;
+  font-size: 12px;
+  margin: 6px 0;
+}
+</style>

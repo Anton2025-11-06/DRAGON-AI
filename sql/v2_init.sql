@@ -404,6 +404,35 @@ CREATE TABLE IF NOT EXISTS `tb_rag_eval_item` (
     KEY `idx_run` (`run_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='逐问答对评测结果表（RAGAS）';
 
+-- 2.6 知识订阅表：把「某 owner 的知识库检索能力」对外暴露成 REST/MCP 的配置
+--   token 不过期（对齐需求），只靠 status(ACTIVE/REVOKED) 收放；仿 tb_workflow_api_key 的
+--   Redis 同步鉴权口径（增删改写 kb_subscription_config，网关读取鉴权 + QPS 限流）。
+--   kb_ids/strategy 是订阅快照：调用侧把 authorized_kb_ids 卡在 kb_ids 内、用 created_by
+--   实时 load_login_user 跑 owner ACL（作者撤授权/删库订阅自动失效）。
+CREATE TABLE IF NOT EXISTS `tb_kb_subscription` (
+    `id`             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `name`           VARCHAR(128) NOT NULL COMMENT '订阅名称',
+    `sub_token`      VARCHAR(64)  NOT NULL COMMENT '对外调用 token（kb_ 前缀，不过期）',
+    `kb_ids`         JSON         COMMENT '开放的知识库 id 列表 [kb_id,...]',
+    `expose_types`   JSON         COMMENT '暴露方式 [REST,MCP]',
+    `strategy_mode`  VARCHAR(16)  NOT NULL DEFAULT 'FIXED' COMMENT 'FIXED=固定策略 CUSTOM=允许调用方传参',
+    `strategy`       JSON         COMMENT '检索策略参数快照 {retrievalMode,topK,scoreThreshold,withGraph,...}',
+    `rate_limit`     INT          NOT NULL DEFAULT 0 COMMENT '每分钟调用上限 0=不限',
+    `status`         VARCHAR(16)  NOT NULL DEFAULT 'ACTIVE' COMMENT 'ACTIVE/REVOKED',
+    `description`    VARCHAR(500) DEFAULT NULL COMMENT '备注',
+    `last_used_time` DATETIME     DEFAULT NULL COMMENT '最近使用时间',
+    `total_calls`    INT          NOT NULL DEFAULT 0 COMMENT '累计调用次数',
+    `is_deleted`     TINYINT      NOT NULL DEFAULT 0 COMMENT '0-正常 1-删除',
+    `created_by`     BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '创建人用户ID（ACL 归属人 + 调用 owner）',
+    `owner_dept_id`  BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '归属部门',
+    `create_time`    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `update_by`      BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '更新人',
+    `update_time`    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_kb_sub_token` (`sub_token`),
+    KEY `idx_kb_sub_owner` (`created_by`, `is_deleted`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='知识订阅表（对外暴露检索能力）';
+
 
 
 -- =====================================================================================
@@ -935,6 +964,7 @@ INSERT IGNORE INTO `tb_menu` (`parent_id`, `menu_name`, `menu_type`, `path`, `co
 (@d_kb, '知识检索', 2, 'retrieve', 'views/wemirr/ai/rag/retrieve/index.vue', 'lucide:scan-search', 2),
 (@d_kb, '图谱检索', 2, 'graph',    'views/wemirr/ai/rag/graph/index.vue',    'lucide:network',     3),
 (@d_kb, '知识评测', 2, 'eval',     'views/wemirr/ai/rag/eval/index.vue',     'lucide:clipboard-check', 4),
+(@d_kb, '知识订阅', 2, 'subscribe', 'views/wemirr/ai/rag/subscribe/index.vue', 'lucide:rss', 5),
 (@d_model_factory, '模型训练',     2, 'train',    'views/wemirr/model/train/index.vue',    NULL, 1),
 (@d_model_factory, '模型部署',     2, 'deploy',   'views/wemirr/model/deploy/index.vue',   NULL, 2),
 (@d_model_factory, '模型评测',     2, 'eval',     'views/wemirr/model/eval/index.vue',     NULL, 3),
@@ -945,6 +975,7 @@ SET @m_kb_doc = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_kb AND `
 SET @m_kb_retrieve = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_kb AND `menu_name` = '知识检索');
 SET @m_kb_graph = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_kb AND `menu_name` = '图谱检索');
 SET @m_kb_eval = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_kb AND `menu_name` = '知识评测');
+SET @m_kb_subscribe = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_kb AND `menu_name` = '知识订阅');
 
 -- 9.4 智能体下的四个页面菜单（技能/MCP/工具已与工作流编排同级，不再有「工具目录」中间层）
 INSERT IGNORE INTO `tb_menu` (`parent_id`, `menu_name`, `menu_type`, `path`, `component`, `icon`, `sort`) VALUES
@@ -1066,7 +1097,12 @@ INSERT IGNORE INTO `tb_menu` (`parent_id`, `menu_name`, `menu_type`, `perm`, `so
 (@m_kb_doc, '新建知识库', 3, 'ai:kb:add',    4),
 (@m_kb_retrieve, '知识检索', 3, 'ai:kb:search', 1),
 (@m_kb_graph, '图谱检索', 3, 'ai:kb:graph',     1),
-(@m_kb_eval, '知识评测', 3, 'ai:kb:eval',     1);
+(@m_kb_eval, '知识评测', 3, 'ai:kb:eval',     1),
+-- 知识订阅：页面准入（list）+ 新建入口（add）；行级编辑/删除另由订阅归属人 ACL 判定
+(@m_kb_subscribe, '订阅查询', 3, 'ai:kb:sub:list',   1),
+(@m_kb_subscribe, '订阅新增', 3, 'ai:kb:sub:add',    2),
+(@m_kb_subscribe, '订阅编辑', 3, 'ai:kb:sub:edit',   3),
+(@m_kb_subscribe, '订阅删除', 3, 'ai:kb:sub:delete', 4);
 
 -- 9.10 智能体编排：目录 + 四模式页面（单智能体/团队/目标/SOP）+ 每页按钮权限点。
 --     RBAC 只管页面准入（list）+ 新建入口（add）+ 授权入口（grant）三类全局按钮；
@@ -1132,10 +1168,10 @@ WHERE r.`role_code` = 'USER'
 -- =====================================================================================
 -- PART 11  执行后自查（结果不符合就是中途有语句没跑完，检查客户端有没有吞掉报错）
 -- =====================================================================================
--- 表 34 张（含智能体编排 4 张）；菜单 124 行 = 目录 8 + 页面 28 + 权限点 88；ADMIN 授权应覆盖这 124 行
-SELECT '表数量（应为 34）' AS `自查项`, COUNT(*) AS `实际` FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE();
-SELECT '菜单行数（应为 124）' AS `自查项`, COUNT(*) AS `实际` FROM `tb_menu`;
-SELECT '菜单分层（应为 1:8 / 2:28 / 3:88）' AS `自查项`, `menu_type` AS `层级`, COUNT(*) AS `实际`
+-- 表 35 张（含知识订阅 tb_kb_subscription）；菜单 129 行 = 目录 8 + 页面 29 + 权限点 92；ADMIN 授权应覆盖这 129 行
+SELECT '表数量（应为 35）' AS `自查项`, COUNT(*) AS `实际` FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE();
+SELECT '菜单行数（应为 129）' AS `自查项`, COUNT(*) AS `实际` FROM `tb_menu`;
+SELECT '菜单分层（应为 1:8 / 2:29 / 3:92）' AS `自查项`, `menu_type` AS `层级`, COUNT(*) AS `实际`
 FROM `tb_menu` GROUP BY `menu_type` ORDER BY `menu_type`;
-SELECT 'ADMIN 授权行数（应为 124）' AS `自查项`, COUNT(*) AS `实际`
+SELECT 'ADMIN 授权行数（应为 129）' AS `自查项`, COUNT(*) AS `实际`
 FROM `tb_role_menu` rm JOIN `tb_role` r ON r.`role_id` = rm.`role_id` WHERE r.`role_code` = 'ADMIN';

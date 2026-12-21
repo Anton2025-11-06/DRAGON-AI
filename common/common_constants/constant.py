@@ -64,6 +64,14 @@ PREFIX_WORKFLOW_API_KEY_QPS = "workflow_api_key_qps"
 # 模型 QPS 计数（双层 hash）：外层 field=model_id，内层 field=qps，value=每秒次数
 PREFIX_MODEL_RATE_LIMIT_QPS = "model_rate_limit_qps"
 
+# ---- 知识库订阅（对外暴露检索能力：REST/MCP 网关鉴权） ----
+# 配置（hash）：field=sub_token，value=JSON {subscriptionId,ownerUserId,rateLimit(QPS),status}
+# 订阅服务增删改时同步写入，网关读取做鉴权与限流；token 不过期，只认 ACTIVE/REVOKED
+# 与 workflow_api_key_config 同构：网关只有 Redis 没有 MySQL，鉴权/限流的数据源必须是这份缓存
+PREFIX_KB_SUB_TOKEN = "kb_subscription_config"
+# QPS 计数（双层 hash）：外层 field=sub_token，内层 field=qps，value=每秒次数
+PREFIX_KB_SUB_TOKEN_QPS = "kb_subscription_qps"
+
 
 # 限流桶保留名（不等于可转发的模块段，不会与业务模块撞名）
 BUCKET_GATEWAY = "gateway"    # /api/{无效模块} 与路径探测类垃圾流量的归口桶

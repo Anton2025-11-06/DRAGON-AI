@@ -1,0 +1,460 @@
+# -*- coding: utf-8 -*-
+"""知识订阅服务：把「某 owner 的知识库检索能力」对外暴露成 REST/MCP。
+
+复刻工作流 API Key 这套成熟模式（见 service_workflow/services/workflow_apikey_service）：
+- token 不过期，格式 kb_ + urlsafe 随机串；生成后可随时查看完整内容（不脱敏）；
+- 增删改同步写 Redis（hash kb_subscription_config），网关只读 Redis 做鉴权 + QPS 限流
+  （网关没有 MySQL，鉴权数据源必须是这份缓存）；
+- 调用侧（REST/MCP）在 service_rag 内用 created_by 实时 load_login_user 还原 owner 载荷跑
+  **owner 的 ACTION_USE ACL**，再把开放范围 kb_ids 传下去——作者撤授权/删库订阅自动失效。
+
+两条鉴权线，别混：
+- **管理线**（CRUD）：走登录态 + RBAC（ai:kb:sub:*）+ 归属人判定（个人资产，仅本人 + ADMIN）；
+- **调用线**（retrieve）：走 sub_token（无登录态），网关放行 + 鉴权限流，下游按 owner ACL 检索。
+"""
+from __future__ import annotations
+
+import json
+import secrets
+from datetime import datetime
+from typing import Any, Optional
+
+from sqlalchemy import func, select, update
+
+from common.common_constants.constant import PREFIX_KB_SUB_TOKEN
+from common.common_log.log_init import log
+from common.common_mysql.mysql import mysql_client
+from common.common_permission.login_payload import load_login_user
+from common.common_permission.permission import is_admin
+from common.common_permission.resource_guard import ACTION_USE
+from common.common_redis.redis import client
+from service.service_rag.models.kb_entity import KnowledgeBase
+from service.service_rag.models.kb_subscription import KbSubscription
+from service.service_rag.schemas.rag_schema import (
+    KbSubPageReq, KbSubResp, KbSubRetrieveReq, KbSubSaveReq,
+)
+from service.service_rag.services.kb_service import KnowledgeBaseService
+from service.service_rag.services.retrieval_service import RagRetrievalService
+
+# 允许的暴露方式（REST 走 POST；MCP 走 SSE + Streamable HTTP）
+EXPOSE_REST = "REST"
+EXPOSE_MCP = "MCP"
+EXPOSE_TYPES_ALL = [EXPOSE_REST, EXPOSE_MCP]
+# 策略模式
+STRATEGY_FIXED = "FIXED"
+STRATEGY_CUSTOM = "CUSTOM"
+STRATEGY_MODES_ALL = [STRATEGY_FIXED, STRATEGY_CUSTOM]
+# 订阅行内 strategy 的合法键（白名单，越界键直接丢，避免脏 JSON 进检索链路）
+_STRATEGY_KEYS = (
+    "retrieval_mode", "top_k", "score_threshold", "vector_weight", "rerank",
+    "rerank_model_id", "with_graph", "graph_depth", "graph_scale",
+    "graph_source_chunks", "chat_model_id",
+)
+
+
+# ==================== Redis 同步（网关鉴权/限流的读取源） ====================
+
+async def _sync_redis_config(sub_token: str, config: dict) -> None:
+    """订阅配置同步 Redis，失败仅告警不影响主链路（页面已改，重开服务或下次保存会再同步）。"""
+    try:
+        await client.hset(PREFIX_KB_SUB_TOKEN,
+                          {sub_token: json.dumps(config, ensure_ascii=False)})
+    except Exception as e:  # noqa: BLE001
+        log.error("sync kb subscription redis failed: {}", e)
+
+
+async def _drop_redis_config(sub_token: str) -> None:
+    try:
+        await client.hdel(PREFIX_KB_SUB_TOKEN, sub_token)
+    except Exception as e:  # noqa: BLE001
+        log.error("delete kb subscription redis failed: {}", e)
+
+
+def _row_config(row: KbSubscription) -> dict:
+    """行 → 网关读取的那份配置（create/update/update_status 共用同一口径）。
+
+    网关只认 status==ACTIVE 与 rateLimit(QPS)；token 不过期，故不放 expireTime。
+    ownerUserId 一并给出：REST/MCP 命中后 service_rag 侧按它 load_login_user 跑 owner ACL。
+    """
+    return {
+        "subscriptionId": row.id,
+        "ownerUserId": row.created_by,
+        "rateLimit": row.rate_limit,
+        "status": row.status,
+    }
+
+
+def _fmt_dt(value: Optional[datetime]) -> Optional[str]:
+    return value.strftime("%Y-%m-%d %H:%M:%S") if isinstance(value, datetime) else None
+
+
+def _norm_strategy(raw: Any) -> dict:
+    """策略字典归一：只认白名单键，None 值剔除（调用侧按「没传=回落库/默认」理解）。"""
+    if not isinstance(raw, dict):
+        return {}
+    return {k: raw[k] for k in _STRATEGY_KEYS if k in raw and raw[k] is not None}
+
+
+def _pick_kb_ids(raw: Any) -> list[int]:
+    ids = []
+    seen = set()
+    for i in raw or []:
+        try:
+            v = int(i)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in seen:
+            seen.add(v)
+            ids.append(v)
+    return ids
+
+
+def _pick_expose(raw: Any) -> list[str]:
+    out = []
+    for t in raw or []:
+        code = str(t or "").strip().upper()
+        if code in EXPOSE_TYPES_ALL and code not in out:
+            out.append(code)
+    return out
+
+
+class KbSubscriptionService:
+    """知识订阅门面（全静态方法，与其它 rag service 调用口径一致）"""
+
+    # ==================== 一、新建 ====================
+    @staticmethod
+    async def create(login_user: dict, req: KbSubSaveReq,
+                     base_url: str = "") -> dict:
+        """创建订阅：校验名称/暴露方式/策略模式 → 卡 kb_ids 全部 ACTION_USE 可见 → 生成 token 落库 → 同步 Redis。
+
+        开放范围必须在订阅人自己的可见集合里（visible_ids ACTION_USE）：
+        不然用户可以凭「被授过又没被授 use 的库」把自己看不见的库对外暴露，越权面直接开洞。
+        """
+        name = (req.name or "").strip()
+        if not name:
+            raise ValueError("订阅名称不能为空")
+        kb_ids = _pick_kb_ids(req.kb_ids)
+        if not kb_ids:
+            raise ValueError("请至少选择一个开放的知识库")
+        expose_types = _pick_expose(req.expose_types)
+        if not expose_types:
+            raise ValueError("请至少选择一种暴露方式（REST / MCP）")
+        strategy_mode = str(req.strategy_mode or STRATEGY_FIXED).strip().upper()
+        if strategy_mode not in STRATEGY_MODES_ALL:
+            raise ValueError(f"非法策略模式：{req.strategy_mode}（可用：FIXED/CUSTOM）")
+        strategy = _norm_strategy(req.strategy.dump() if req.strategy else {})
+        if strategy_mode == STRATEGY_FIXED and not strategy:
+            raise ValueError("固定策略模式必须配置检索策略参数")
+
+        user_id = int(login_user.get("user_id") or 0)
+        dept_id = int(login_user.get("dept_id") or 0)
+        async with mysql_client.get_session() as session:
+            # 卡开放范围：逐个库确认订阅人当前有 use 权（不在可见集合里直接拒绝）
+            visible = set(await KnowledgeBaseService.visible_ids(
+                login_user, session=session, action=ACTION_USE))
+            outside = [i for i in kb_ids if i not in visible]
+            if outside:
+                raise ValueError(f"这些知识库你没有使用权限，无法开放：{outside}")
+            if (await session.execute(select(KbSubscription.id).where(
+                    KbSubscription.name == name,
+                    KbSubscription.created_by == user_id,
+                    KbSubscription.is_deleted == 0))).first():
+                raise ValueError(f"已存在同名订阅：{name}")
+
+            sub_token = "kb_" + secrets.token_urlsafe(24)
+            row = KbSubscription(
+                name=name, sub_token=sub_token, kb_ids=kb_ids,
+                expose_types=expose_types, strategy_mode=strategy_mode,
+                strategy=strategy, rate_limit=int(req.rate_limit or 0),
+                status="ACTIVE", description=req.description,
+                created_by=user_id, owner_dept_id=dept_id)
+            session.add(row)
+            await session.flush()
+            sub_id = row.id
+            await session.commit()
+            await _sync_redis_config(sub_token, _row_config(row))
+
+        log.info("知识订阅已创建: id={} name={} owner={} kb={} expose={}",
+                 sub_id, name, user_id, kb_ids, expose_types)
+        resp = KbSubCreateRespBuild.build(row, base_url)
+        return resp.dump()
+
+    # ==================== 二、分页 ====================
+    @staticmethod
+    async def page(login_user: dict, req: KbSubPageReq, base_url: str = "") -> dict:
+        """订阅分页（个人资产：仅归属人 + ADMIN 全见）。"""
+        async with mysql_client.get_session() as session:
+            conds = [KbSubscription.is_deleted == 0]
+            if not is_admin(login_user):
+                conds.append(KbSubscription.created_by == int(login_user.get("user_id") or 0))
+            if req.name:
+                conds.append(KbSubscription.name.like(f"%{req.name}%"))
+            if req.status:
+                conds.append(KbSubscription.status == req.status.upper())
+            total = (await session.execute(
+                select(func.count()).select_from(KbSubscription).where(*conds))).scalar() or 0
+            rows = (await session.execute(
+                select(KbSubscription).where(*conds)
+                .order_by(KbSubscription.id.desc())
+                .limit(req.size).offset((req.current - 1) * req.size))).scalars().all()
+            kb_names = await KbSubscriptionService._kb_name_map(
+                session, [i for r in rows for i in (r.kb_ids or [])])
+            records = [KbSubscriptionService._to_resp(r, base_url, kb_names).dump() for r in rows]
+            return {"records": records, "total": total,
+                    "current": req.current, "size": req.size}
+
+    # ==================== 三、详情 ====================
+    @staticmethod
+    async def detail(login_user: dict, sub_id: int, base_url: str = "") -> dict:
+        async with mysql_client.get_session() as session:
+            row = await KbSubscriptionService._require(
+                session, login_user, int(sub_id), "查看")
+            kb_names = await KbSubscriptionService._kb_name_map(session, row.kb_ids or [])
+            return KbSubscriptionService._to_resp(row, base_url, kb_names).dump()
+
+    # ==================== 四、修改 ====================
+    @staticmethod
+    async def update(login_user: dict, sub_id: int, req: KbSubSaveReq,
+                     base_url: str = "") -> bool:
+        """编辑订阅：名称/范围/暴露方式/策略/限流；token 不变（换 token 请删了重建）。
+
+        同样卡开放范围的 use 可见性（改范围可能塞进自己没权的库）。改完必须同步 Redis，
+        否则网关仍按旧的 rateLimit/status 放行。
+        """
+        async with mysql_client.get_session() as session:
+            row = await KbSubscriptionService._require(
+                session, login_user, int(sub_id), "修改")
+            name = (req.name or "").strip() or row.name
+            kb_ids = _pick_kb_ids(req.kb_ids) or (row.kb_ids or [])
+            if not kb_ids:
+                raise ValueError("请至少选择一个开放的知识库")
+            expose_types = _pick_expose(req.expose_types) or (row.expose_types or [])
+            if not expose_types:
+                raise ValueError("请至少选择一种暴露方式（REST / MCP）")
+            strategy_mode = str(req.strategy_mode or row.strategy_mode).strip().upper()
+            if strategy_mode not in STRATEGY_MODES_ALL:
+                raise ValueError(f"非法策略模式：{req.strategy_mode}（可用：FIXED/CUSTOM）")
+            if req.strategy is not None:
+                strategy = _norm_strategy(req.strategy.dump())
+            else:
+                strategy = _norm_strategy(row.strategy)
+            if strategy_mode == STRATEGY_FIXED and not strategy:
+                raise ValueError("固定策略模式必须配置检索策略参数")
+            if name != row.name and (await session.execute(select(KbSubscription.id).where(
+                    KbSubscription.name == name,
+                    KbSubscription.created_by == row.created_by,
+                    KbSubscription.id != sub_id,
+                    KbSubscription.is_deleted == 0))).first():
+                raise ValueError(f"已存在同名订阅：{name}")
+
+            visible = set(await KnowledgeBaseService.visible_ids(
+                login_user, session=session, action=ACTION_USE))
+            outside = [i for i in kb_ids if i not in visible]
+            if outside:
+                raise ValueError(f"这些知识库你没有使用权限，无法开放：{outside}")
+
+            await session.execute(update(KbSubscription).where(
+                KbSubscription.id == sub_id).values(
+                name=name, kb_ids=kb_ids, expose_types=expose_types,
+                strategy_mode=strategy_mode, strategy=strategy,
+                rate_limit=int(req.rate_limit if req.rate_limit is not None else row.rate_limit),
+                description=req.description if req.description is not None else row.description,
+                update_by=int(login_user.get("user_id") or 0)))
+            await session.commit()
+            fresh = await session.get(KbSubscription, sub_id)
+            await _sync_redis_config(fresh.sub_token, _row_config(fresh))
+        log.info("知识订阅已修改: id={} kb={} expose={}", sub_id, kb_ids, expose_types)
+        return True
+
+    # ==================== 五、启停 ====================
+    @staticmethod
+    async def update_status(login_user: dict, sub_id: int, status: str) -> bool:
+        status = str(status or "").strip().upper()
+        if status == "DISABLED":  # 兼容旧前端「禁用」语义
+            status = "REVOKED"
+        if status not in ("ACTIVE", "REVOKED"):
+            raise ValueError("非法状态：仅支持 ACTIVE/REVOKED")
+        async with mysql_client.get_session() as session:
+            row = await KbSubscriptionService._require(
+                session, login_user, int(sub_id), "修改")
+            await session.execute(update(KbSubscription).where(
+                KbSubscription.id == sub_id).values(
+                status=status, update_by=int(login_user.get("user_id") or 0)))
+            await session.commit()
+            fresh = await session.get(KbSubscription, sub_id)
+            await _sync_redis_config(fresh.sub_token, _row_config(fresh))
+        log.info("知识订阅状态变更: id={} status={}", sub_id, status)
+        return True
+
+    # ==================== 六、删除 ====================
+    @staticmethod
+    async def delete(login_user: dict, sub_id: int) -> bool:
+        """软删订阅并清 Redis（token 立即对网关失效）。"""
+        async with mysql_client.get_session() as session:
+            row = await KbSubscriptionService._require(
+                session, login_user, int(sub_id), "删除")
+            await session.execute(update(KbSubscription).where(
+                KbSubscription.id == sub_id).values(
+                is_deleted=1, update_by=int(login_user.get("user_id") or 0)))
+            await session.commit()
+            await _drop_redis_config(row.sub_token)
+        log.info("知识订阅已删除: id={} token={}...", sub_id, row.sub_token[:12])
+        return True
+
+    # ==================== 七、调用侧检索（REST/MCP 共用这一颗） ====================
+    @staticmethod
+    async def retrieve(sub_token: str, req: KbSubRetrieveReq) -> dict:
+        """凭 sub_token 检索：MySQL 取订阅行 → load_login_user(owner) 跑 owner 实时 ACL → 按策略组装 search_detail。
+
+        关键口径：
+        - **owner 实时 ACL**：authorized_kb_ids 不传（留空），靠 load_login_user(owner) 的
+          visible_ids 现算——作者把自己库撤了/删了，订阅自然查不到那条，无需维护；
+        - **范围不外溢**：调用方传的 kb_ids 与订阅开放范围取交集，绝不允许超出 kb_ids；
+        - **策略分模式**：FIXED 完全用订阅策略、忽略调用方覆盖；CUSTOM 调用方可覆盖形态参数。
+        """
+        token = str(sub_token or "").strip()
+        async with mysql_client.get_session() as session:
+            row = (await session.execute(select(KbSubscription).where(
+                KbSubscription.sub_token == token,
+                KbSubscription.is_deleted == 0))).scalar_one_or_none()
+        if not row:
+            raise ValueError("订阅不存在或已删除")
+        if row.status != "ACTIVE":
+            raise ValueError("订阅已停用")
+        kb_scope = _pick_kb_ids(row.kb_ids)
+        if not kb_scope:
+            raise ValueError("订阅未开放任何知识库")
+
+        # 本次限定库：调用方传了取交集，没传用订阅全部；交集为空即直接返回空（不外溢）
+        requested = _pick_kb_ids(req.kb_ids)
+        effective = [i for i in (requested or kb_scope) if i in set(kb_scope)]
+        if not effective:
+            return {"query": req.query, "total": 0, "hits": [], "kbIds": [],
+                    "warnings": ["请求的知识库不在订阅开放范围内"]}
+
+        # owner 实时身份（作者停用/删除会抛错 → 翻译成订阅不可用）
+        try:
+            owner = await load_login_user(row.created_by)
+        except ValueError as e:
+            raise ValueError(f"订阅创建人身份失效：{e}")
+
+        strat = _norm_strategy(row.strategy)
+        fixed = row.strategy_mode == STRATEGY_FIXED
+
+        def resolve(key: str, caller: Any) -> Any:
+            if fixed:
+                return strat.get(key)
+            return caller if caller is not None else strat.get(key)
+
+        with_graph = bool(resolve("with_graph", req.with_graph))
+        if with_graph and not int(resolve("chat_model_id", None) or 0):
+            raise ValueError("订阅开启了图谱增强但未配置对话模型，请在订阅策略里选择对话模型")
+
+        hits, warnings = await RagRetrievalService.search_detail(
+            owner, kb_ids=effective, query=req.query or "", image_url=req.image_url or "",
+            top_k=int(resolve("top_k", req.top_k) or 0),
+            score_threshold=resolve("score_threshold", req.score_threshold),
+            retrieval_mode=resolve("retrieval_mode", req.retrieval_mode),
+            vector_weight=resolve("vector_weight", None),
+            rerank=resolve("rerank", None),
+            rerank_model_id=int(resolve("rerank_model_id", None) or 0),
+            with_graph=with_graph,
+            chat_model_id=int(resolve("chat_model_id", None) or 0),
+            graph_depth=resolve("graph_depth", req.graph_depth),
+            graph_scale=resolve("graph_scale", req.graph_scale),
+            graph_source_chunks=bool(resolve("graph_source_chunks", False)),
+            metadata_filters=None if fixed else (req.metadata_filters or None),
+            authorized_kb_ids=None)
+
+        await KbSubscriptionService._touch_usage(row.id)
+        return {"query": req.query or None, "total": len(hits), "hits": hits,
+                "kbIds": effective, "warnings": list(warnings or [])}
+
+    @staticmethod
+    async def _touch_usage(sub_id: int) -> None:
+        """刷新调用统计（最近使用时间 + 累计次数）；单独一颗、失败不影响检索结果返回。"""
+        try:
+            async with mysql_client.get_session() as session:
+                await session.execute(update(KbSubscription).where(
+                    KbSubscription.id == sub_id).values(
+                    last_used_time=datetime.now(),
+                    total_calls=KbSubscription.total_calls + 1))
+                await session.commit()
+        except Exception as e:  # noqa: BLE001
+            log.error("更新订阅调用统计失败: id={}: {}", sub_id, e)
+
+    # ==================== 内部：归属校验与序列化 ====================
+    @staticmethod
+    async def _require(session, login_user: dict, sub_id: int, action: str) -> KbSubscription:
+        """取行 + 归属判定（个人资产：仅创建人 + ADMIN）。"""
+        row = (await session.execute(select(KbSubscription).where(
+            KbSubscription.id == sub_id,
+            KbSubscription.is_deleted == 0))).scalar_one_or_none()
+        if not row:
+            raise ValueError("订阅不存在")
+        if not is_admin(login_user) and row.created_by != int(login_user.get("user_id") or 0):
+            raise ValueError(f"无权{action}这条订阅")
+        return row
+
+    @staticmethod
+    async def _kb_name_map(session, kb_ids: list[int]) -> dict[int, str]:
+        if not kb_ids:
+            return {}
+        rows = (await session.execute(
+            select(KnowledgeBase.kb_id, KnowledgeBase.kb_name).where(
+                KnowledgeBase.kb_id.in_(set(kb_ids))))).all()
+        return {int(k): n for k, n in rows}
+
+    @staticmethod
+    def _to_resp(row: KbSubscription, base_url: str,
+                 kb_names: dict[int, str]) -> KbSubResp:
+        urls = build_call_urls(row.sub_token, row.expose_types or [], base_url)
+        return KbSubResp(
+            id=row.id, name=row.name, description=row.description,
+            sub_token=row.sub_token, kb_ids=_pick_kb_ids(row.kb_ids),
+            expose_types=list(row.expose_types or []), strategy_mode=row.strategy_mode,
+            strategy=_norm_strategy(row.strategy), rate_limit=row.rate_limit,
+            status=row.status, last_used_time=_fmt_dt(row.last_used_time),
+            total_calls=row.total_calls, created_by=row.created_by,
+            create_time=_fmt_dt(row.create_time), update_time=_fmt_dt(row.update_time),
+            kb_names=[kb_names.get(i) or f"#{i}" for i in _pick_kb_ids(row.kb_ids)],
+            rest_url=urls.get("rest_url"), mcp_urls=urls.get("mcp_urls", {}))
+
+
+class KbSubCreateRespBuild:
+    """新建回执装配（复用 _to_resp 的 URL 逻辑，只回必要字段）。"""
+
+    @staticmethod
+    def build(row: KbSubscription, base_url: str) -> "object":
+        from service.service_rag.schemas.rag_schema import KbSubCreateResp
+        urls = build_call_urls(row.sub_token, row.expose_types or [], base_url)
+        return KbSubCreateResp(
+            id=row.id, sub_token=row.sub_token, name=row.name,
+            rest_url=urls.get("rest_url"), mcp_urls=urls.get("mcp_urls", {}))
+
+
+# ==================== 调用地址装配（REST + MCP，都经网关） ====================
+
+def build_call_urls(sub_token: str, expose_types: list[str], base_url: str) -> dict:
+    """按 base_url（网关对外地址）拼 REST / MCP 调用入口，前端直接复制。
+
+    - REST：POST {base}/api/rag/subscription-retrieve，token 走 header X-Sub-Token；
+    - MCP ：token 优先走 header X-Sub-Token，回落 URL query ``?token=``（streamable 单次
+      请求 query 够用；SSE 的 message POST 地址由服务端生成、query 不随行，故 SSE 更依赖
+      header，客户端配置里带上即可）。SSE 与 Streamable 两个端点分别给出（云端托管无法被
+      远程 stdio，故不给 stdio）。路径契约与 service_rag 挂载一致（见 mcp_server.py）。
+    base_url 为空时给相对路径（前端用当前 origin 填写）。
+    """
+    base = (base_url or "").rstrip("/")
+    types = _pick_expose(expose_types)
+    out: dict[str, Any] = {"rest_url": None, "mcp_urls": {}}
+    if EXPOSE_REST in types:
+        out["rest_url"] = f"{base}/api/rag/subscription-retrieve"
+    if EXPOSE_MCP in types:
+        out["mcp_urls"] = {
+            # 尾斜杠：Mount("/mcp") 只匹配 /mcp/...，不带斜杠会被网关 307 重定向
+            "streamable": f"{base}/api/rag/mcp/?token={sub_token}",
+            "sse": f"{base}/api/rag/mcp-sse/sse?token={sub_token}",
+        }
+    return out
+

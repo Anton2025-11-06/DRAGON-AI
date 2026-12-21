@@ -90,7 +90,7 @@
    ```bash
    mysql --default-character-set=utf8mb4 -h <host> -u root -p < sql/v2_init.sql
    ```
-2. **Create the Nacos configs** — one per `data_id` = service name (`service_system/login/workflow/rag/gateway/harness` and `arq_workflow/arq_ragflow`), copying `sql/init_nacos.yaml` and changing connection details. Key points: each `arq_*` `redis.url` must match the producer service's Redis or jobs go unconsumed; graphflow adds no new `data_id` (it reads the `arq_ragflow` section, only the queue name is separate); deep exploration needs the `service_harness` section (opensandbox / agentscope / skills).
+2. **Create the Nacos configs** — one per `data_id` = service name (`service_system/login/workflow/rag/gateway/harness` and `arq_workflow/arq_ragflow`), copying `sql/old/init_nacos.yaml` and changing connection details. Key points: each `arq_*` `redis.url` must match the producer service's Redis or jobs go unconsumed; graphflow adds no new `data_id` (it reads the `arq_ragflow` section, only the queue name is separate); deep exploration needs the `service_harness` section (opensandbox / agentscope / skills).
 3. **Start the back end** — six services plus the four worker pipelines; see "Running locally" or "Docker".
 4. **Start the front end** — `pnpm build:antd` produces static files; serve them with nginx and proxy `/api` to the gateway.
 
@@ -218,7 +218,7 @@ Infra  Nacos (registry + all business config) · MySQL · Redis · Aliyun OSS ·
 | `docs/workflow-design.md` | Orchestration module design |
 | `docs/RAG知识库模块开发SPEC.md` | Requirements and design baseline of the knowledge-base (RAG) module |
 | `sql/v2_init.sql` | The only database initialisation entry for a fresh environment |
-| `sql/init_nacos.yaml` | Nacos config sample (what every `storage:` field means and how the arq pipelines stay in sync) |
+| `sql/old/init_nacos.yaml` | Nacos config sample (what every `storage:` field means and how the arq pipelines stay in sync) |
 
 ---
 

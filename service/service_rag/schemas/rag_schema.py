@@ -665,6 +665,116 @@ class RuntimeConfigResp(CamelModel):
     open_api_max_files: int = 0
 
 
+# ==================== 知识订阅（对外暴露检索能力） ====================
+
+
+class KbSubStrategyReq(CamelModel):
+    """订阅的检索策略（固定策略时落库的参数集；与 RetrieveReq 同字段名）。
+
+    只放「检索形态」相关参数，不含 kb_ids（开放范围单独存）也不含 query/image_url
+    （那些是调用时才传的运行期参数）。
+    """
+
+    retrieval_mode: Optional[str] = Field(None, description="VECTOR/KEYWORD/HYBRID，空=库默认")
+    top_k: Optional[int] = Field(None, ge=1, le=100, description="召回条数")
+    score_threshold: Optional[float] = Field(None, ge=0, le=1, description="相似度阈值")
+    vector_weight: Optional[float] = Field(None, ge=0, le=1, description="混合检索里向量路权重")
+    rerank: Optional[bool] = Field(None, description="是否重排")
+    rerank_model_id: Optional[int] = Field(None, ge=0, description="重排模型 id，0=不启用")
+    with_graph: Optional[bool] = Field(False, description="是否开启图谱增强召回（仅 doc 型）")
+    graph_depth: Optional[int] = Field(None, ge=1, le=4, description="图谱邻域深度（默认 2，上限 4）")
+    graph_scale: Optional[int] = Field(None, ge=1, le=100, description="图谱每路召回规模（默认 10，上限 100）")
+    graph_source_chunks: Optional[bool] = Field(False, description="图谱一路是否回捞原文切片")
+    chat_model_id: Optional[int] = Field(None, ge=0, description="图谱抽词/问答的对话模型 id")
+
+
+class KbSubSaveReq(CamelModel):
+    """新建/修改知识订阅（同一个模型）。
+
+    - kb_ids：开放的知识库范围（必须是订阅人 ACTION_USE 可见的库，创建/修改时校验）；
+    - expose_types：暴露方式子集，取值 REST / MCP（至少选一个）；
+    - strategy_mode：FIXED=订阅里配死策略；CUSTOM=允许调用方传参覆盖；
+    - strategy：FIXED 时必填（这份就是调用侧用的参数），CUSTOM 时作为「调用方没传时的默认」。
+    """
+
+    name: str = Field(..., min_length=1, max_length=128, description="订阅名称")
+    description: Optional[str] = Field(None, max_length=500, description="备注")
+    kb_ids: list[int] = Field(default_factory=list, description="开放的知识库 id 列表")
+    expose_types: list[str] = Field(default_factory=lambda: ["REST"],
+                                   description="暴露方式 [REST,MCP]")
+    strategy_mode: str = Field("FIXED", description="FIXED=固定策略 / CUSTOM=允许调用方传参")
+    strategy: Optional[KbSubStrategyReq] = Field(None, description="检索策略")
+    rate_limit: Optional[int] = Field(0, ge=0, le=100000, description="每分钟上限 0=不限")
+
+
+class KbSubPageReq(PageReq):
+    """订阅分页（只看自己创建的 + ADMIN 全见）。"""
+
+    name: Optional[str] = Field(None, max_length=128, description="名称模糊匹配")
+    status: Optional[str] = Field(None, description="ACTIVE/REVOKED")
+
+
+class KbSubStatusReq(CamelModel):
+    """启停订阅（token 不过期，只靠 ACTIVE/REVOKED 收放）。"""
+
+    status: str = Field(..., description="ACTIVE/REVOKED")
+
+
+class KbSubRetrieveReq(CamelModel):
+    """REST/MCP 调用侧入参（机器通道，不走登录态）。
+
+    - query / image_url：本次检索内容（至少给一个）；
+    - strategy_mode=CUSTOM 时这些参数才允许覆盖订阅默认；FIXED 时忽略调用方传参。
+    sub_token 不走本模型：REST 从 header(X-Sub-Token) 取，MCP 从路径/查询内嵌 token 取。
+    """
+
+    query: Optional[str] = Field(None, max_length=2000, description="文本查询")
+    image_url: Optional[str] = Field(None, description="图搜图的查询图片地址")
+    top_k: Optional[int] = Field(None, ge=1, le=100, description="召回条数（CUSTOM 才可覆盖）")
+    score_threshold: Optional[float] = Field(None, ge=0, le=1, description="相似度阈值")
+    retrieval_mode: Optional[str] = Field(None, description="VECTOR/KEYWORD/HYBRID")
+    kb_ids: Optional[list[int]] = Field(None, description="本次限定的库（必须在订阅开放范围内）")
+    with_graph: Optional[bool] = Field(None, description="图谱增强开关")
+    graph_depth: Optional[int] = Field(None, ge=1, le=4, description="图谱邻域深度")
+    graph_scale: Optional[int] = Field(None, ge=1, le=100, description="图谱每路召回规模")
+    metadata_filters: Optional[list[dict]] = Field(None, description="元数据过滤（CUSTOM 专用）")
+
+
+class KbSubResp(CamelModel):
+    """订阅行（列表与详情共用；token 不脱敏，随时可查完整内容）。"""
+
+    id: int = 0
+    name: str = ""
+    description: Optional[str] = None
+    sub_token: str = ""
+    kb_ids: list[int] = Field(default_factory=list)
+    expose_types: list[str] = Field(default_factory=list)
+    strategy_mode: str = "FIXED"
+    strategy: dict = Field(default_factory=dict)
+    rate_limit: int = 0
+    status: str = "ACTIVE"
+    last_used_time: Optional[str] = None
+    total_calls: int = 0
+    created_by: int = 0
+    create_time: Optional[str] = None
+    update_time: Optional[str] = None
+    # 开放库的名称冗余（列表展示不回连；调用时无需，仅供页面展示）
+    kb_names: list[str] = Field(default_factory=list)
+    # REST/MCP 调用地址示例（后端按当前请求 host 拼好，前端直接复制）
+    rest_url: Optional[str] = None
+    mcp_urls: dict = Field(default_factory=dict)
+
+
+class KbSubCreateResp(CamelModel):
+    """新建回执：把明文 token 与调用地址回给页面（仅创建时一次性展示入口）。"""
+
+    id: int = 0
+    sub_token: str = ""
+    name: str = ""
+    rest_url: Optional[str] = None
+    mcp_urls: dict = Field(default_factory=dict)
+
+
 __all__ = [
     "CamelModel", "PageReq", "IdsReq",
     "KbPageReq", "KbSaveReq", "KnowledgeBaseResp",
@@ -675,4 +785,6 @@ __all__ = [
     "GraphQueryReq", "GraphBuildReq", "GraphNodeResp", "GraphEdgeResp", "GraphResp",
     "EvalPairReq", "EvalRunCreateReq", "EvalRunPageReq", "EvalItemResp", "EvalRunResp",
     "RuntimeConfigResp",
+    "KbSubStrategyReq", "KbSubSaveReq", "KbSubPageReq", "KbSubStatusReq",
+    "KbSubRetrieveReq", "KbSubResp", "KbSubCreateResp",
 ]

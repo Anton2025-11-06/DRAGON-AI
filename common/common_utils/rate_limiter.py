@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from common.common_constants.constant import PREFIX_RATE_LIMIT, PREFIX_MODEL_RATE_LIMIT_QPS, PREFIX_WORKFLOW_API_KEY_QPS
+from common.common_constants.constant import PREFIX_RATE_LIMIT, PREFIX_MODEL_RATE_LIMIT_QPS, PREFIX_WORKFLOW_API_KEY_QPS, PREFIX_KB_SUB_TOKEN_QPS
 from common.common_log.log_init import log
 from common.common_redis.redis import client
 
@@ -111,6 +111,32 @@ class RateLimiter:
         except Exception as e:  # noqa: BLE001
             # Redis 抖动时降级放行（fail-open），避免限流器故障拖垮 API 执行链路
             log.warning(f"RateLimiter.check_workflow_api_qps failed (key={api_key[:12]}...): {str(e)} — fail-open")
+            return True
+        return count <= qps_limit
+
+    # ==================== 知识库订阅 Token QPS 限流 ====================
+
+    @staticmethod
+    async def check_kb_sub_qps(sub_token: str, qps_limit: int) -> bool:
+        """知识库订阅 Token QPS 限流（与工作流 API Key 同一套双层 hash + 字段级 TTL）：
+          外层 kb_subscription_qps  field=sub_token（活跃索引）
+          内层 kb_subscription_qps:{sub_token}  field=qps，value=窗口内次数
+        :param sub_token: 订阅 Token 原文
+        :param qps_limit: 60 秒最大请求数（0=不限，调用方保证 >0）
+        :return: True 放行，False 超限
+        """
+        redis = client.client
+        try:
+            count = await redis.eval(
+                _INCR_AND_EXPIRE_SCRIPT_QPS, 2,
+                PREFIX_KB_SUB_TOKEN_QPS,
+                PREFIX_KB_SUB_TOKEN_QPS + ":" + sub_token,
+                sub_token,
+                "qps",
+                60,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"RateLimiter.check_kb_sub_qps failed (token={sub_token[:12]}...): {str(e)} — fail-open")
             return True
         return count <= qps_limit
 

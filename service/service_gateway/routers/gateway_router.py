@@ -13,7 +13,7 @@ from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 
 from common.common_log.log_init import log
 from common.common_constants.constant import (PREFIX_LOGIN, PREFIX_WORKFLOW_API_KEY,
-                                              SERVICE_ALIASES)
+                                              PREFIX_KB_SUB_TOKEN, SERVICE_ALIASES)
 from common.common_entity.response_schema import ApiResponse
 from common.common_httpx.httpx import httpx_pool
 from common.common_nacos.nacos_client import nacos_client
@@ -97,6 +97,12 @@ async def proxy(service_name: str, path: str, request: Request):
     # ===== 工作流 API Key 模式：X-Workflow-Token 的鉴权与 QPS 限流都在网关做（下游读不到 key 配置）=====
     if service_name == "service_workflow" and request.headers.get("X-Workflow-Token"):
         return await workflow_api_proxy(request, path, url, headers, body)
+
+    # ===== 知识库订阅：REST 调用线（subscription-retrieve）+ MCP 线（mcp / mcp-sse）=====
+    # 两条线都无登录态，凭 sub_token 鉴权 + QPS 限流后转发到 service_rag（下游按 owner ACL 检索）。
+    if service_name == "service_rag" and (
+            path.startswith("subscription-retrieve") or path.startswith("mcp")):
+        return await kb_sub_proxy(request, path, url, headers, body)
 
     return await forward_downstream(request, url, headers, body)
 
@@ -362,13 +368,76 @@ async def workflow_submit_proxy(request: Request, url: str, headers: dict,
         json.dumps(outbound, ensure_ascii=False).encode())
 
 
+# ==================== 知识库订阅（REST + MCP 对外调用） ====================
+
+def _kb_sub_token(request: Request) -> str:
+    """取订阅 token：REST 走 header X-Sub-Token，MCP 优先 header、回落 query ?token=。
+
+    与 service_rag 侧 mcp_server._resolve_token 口径一致（网关先鉴一道，下游再按 owner
+    ACL 检索）；REST 的 token 只从 header 取（下游 retrieve 也只认 header）。
+    """
+    raw = (request.headers.get("X-Sub-Token") or "").strip()
+    if not raw:
+        auth = (request.headers.get("Authorization") or "").strip()
+        # 仅 MCP 线允许拿 Authorization 当 sub_token（REST 管理线的 Authorization 是登录态，
+        # 但管理线不进本函数，此处拿到的只会是 MCP 客户端带的订阅凭证）
+        if request.url.path.startswith("/api/rag/mcp") and auth:
+            raw = auth[7:].strip() if auth[:7].lower() == "bearer " else auth
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    if not raw:
+        for k in ("token", "sub_token", "subToken"):
+            v = request.query_params.get(k)
+            if v:
+                raw = v.strip()
+                break
+    return raw
+
+
+async def kb_sub_proxy(request: Request, path: str, url: str,
+                       headers: dict, body: bytes):
+    """知识库订阅调用的网关入口：token 鉴权 + QPS 限流 + 转发（MCP 走流式）。
+
+    token 不过期，只靠 status(ACTIVE/REVOKED) 收放；网关只读 Redis（无 MySQL）。
+    鉴权不过直接回 401/403/429；过了才转给 service_rag，下游按 owner 实时 ACL 检索。
+    """
+    token = _kb_sub_token(request)
+    if not token:
+        return JSONResponse(status_code=401,
+                            content=ApiResponse.error(401, "缺少订阅 token（X-Sub-Token 或 ?token=）"))
+    raw = await client.hget(PREFIX_KB_SUB_TOKEN, token)
+    if not raw:
+        return JSONResponse(status_code=401,
+                            content=ApiResponse.error(401, "无效的订阅 token"))
+    try:
+        cfg = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return JSONResponse(status_code=401,
+                            content=ApiResponse.error(401, "无效的订阅 token"))
+    if cfg.get("status") != "ACTIVE":
+        return JSONResponse(status_code=403,
+                            content=ApiResponse.error(403, "订阅已停用"))
+    rate_limit = int(cfg.get("rateLimit") or 0)
+    if rate_limit > 0 and not await RateLimiter.check_kb_sub_qps(token, rate_limit):
+        return JSONResponse(status_code=429,
+                            content=ApiResponse.error(429, "请求频率超过订阅限制，请稍后再试"))
+    # MCP（mcp / mcp-sse）必须流式转发：SSE 长连接、streamable 回 text/event-stream；
+    # 整读整转会缓冲到流结束才下发，会话握手直接死。REST 调用是普通 JSON，不强制流式。
+    is_mcp = path.startswith("mcp")
+    return await forward_downstream(request, url, headers, body, force_stream=is_mcp)
+
+
 # ==================== 通用转发 ====================
 
-async def forward_downstream(request: Request, url: str, headers: dict, body: bytes):
-    """统一下游转发：SSE/流式端点流式转发（token 实时推送），其余整读整转。"""
+async def forward_downstream(request: Request, url: str, headers: dict, body: bytes,
+                             force_stream: bool = False):
+    """统一下游转发：SSE/流式端点流式转发（token 实时推送），其余整读整转。
+
+    force_stream：知识库订阅 MCP 等协议层 accept 不确定的流式端点，由调用方强制走流式。
+    """
     # SSE / 流式端点：必须流式转发。若用整读整转（client.request + resp.content），
     # 运行中/暂停中执行的事件流会被缓冲到流结束才下发，前端实时 token/暂停事件全丢。
-    is_stream = url.endswith("/subscribe") or \
+    is_stream = force_stream or url.endswith("/subscribe") or \
                 "text/event-stream" in (request.headers.get("accept") or "")
     if is_stream:
         try:

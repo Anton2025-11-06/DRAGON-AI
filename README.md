@@ -93,7 +93,7 @@
    ```bash
    mysql --default-character-set=utf8mb4 -h <host> -u root -p < sql/v2_init.sql
    ```
-2. **建 Nacos 配置** —— `data_id` = 服务名（`service_system/login/workflow/rag/gateway/harness` 与 `arq_workflow/arq_ragflow`），内容照抄 `sql/init_nacos.yaml` 改连接信息。要点：`arq_*` 的 `redis.url` 必须与对应服务的生产者同源，否则任务投了没人消费；graphflow 不新增 `data_id`，与 ragflow 同读 `arq_ragflow` 段、只队列名独立；深度探索需 `service_harness` 段（opensandbox / agentscope / skills）。
+2. **建 Nacos 配置** —— `data_id` = 服务名（`service_system/login/workflow/rag/gateway/harness` 与 `arq_workflow/arq_ragflow`），内容照抄 `sql/old/init_nacos.yaml` 改连接信息。要点：`arq_*` 的 `redis.url` 必须与对应服务的生产者同源，否则任务投了没人消费；graphflow 不新增 `data_id`，与 ragflow 同读 `arq_ragflow` 段、只队列名独立；深度探索需 `service_harness` 段（opensandbox / agentscope / skills）。
 3. **起后端** —— 六个服务 + 四条 worker 流水线，见「本机启动」或「Docker」。
 4. **起前端** —— `pnpm build:antd` 出静态产物交 nginx，把 `/api` 反代到网关。
 
@@ -221,7 +221,7 @@ system :9001 · login :9004 · workflow :9003 · rag :9002 · harness :9005
 | `docs/workflow-design.md` | 编排模块设计 |
 | `docs/RAG知识库模块开发SPEC.md` | 知识库（RAG）模块需求与设计口径 |
 | `sql/v2_init.sql` | 新环境数据库初始化唯一入口 |
-| `sql/init_nacos.yaml` | Nacos 配置样例（storage 段字段含义、arq 流水线同源关系） |
+| `sql/old/init_nacos.yaml` | Nacos 配置样例（storage 段字段含义、arq 流水线同源关系） |
 
 ---
 
