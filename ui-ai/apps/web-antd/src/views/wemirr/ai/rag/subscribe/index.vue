@@ -247,21 +247,24 @@ async function openEdit(row: KbSubResp) {
 }
 
 /**
- * 开关的三态语义（页面必须说清，不然用户会以为“开了就是对外能用”）：
+ * 开关的三态语义（页面必须说清，不然用户会以为“开了就是对外默认开着”）：
  * 关掉 = 这项能力完全关（调用方无权现场打开）；固定策略下开了 = 强制启用；
- * 自定义传参下开了 = 把开关本身开放出去，要不要启用由 agent 逐次定。
+ * 自定义传参下开了 = 只把开关开放出去，**默认不启用**，agent 显式传 true 才走这一路。
  */
-function capNote(on: boolean | undefined, label: string, keys: string) {
+function capNote(on: boolean | undefined, label: string, key: string) {
   if (!on) return `未开启：调用方也无法现场${label}`;
   if (form.strategyMode === STRATEGY_FIXED)
     return `固定策略：调用时强制${label}，调用方不能关`;
-  return `自定义传参：已把 ${keys} 开放给调用方，本次要不要${label}由 agent 定（不传=${label}）`;
+  return `自定义传参：已把 ${key} 开放给调用方，但默认不${label}，agent 显式传 ${key}=true 才${label}`;
 }
 
 const rerankCapNote = computed(() =>
   capNote(form.strategy.rerank, '重排', 'rerank'));
 const graphCapNote = computed(() =>
-  capNote(form.strategy.with_graph, '走图谱增强', 'with_graph/graph_depth/graph_scale/graph_source_chunks'));
+  capNote(form.strategy.with_graph, '走图谱增强', 'with_graph'));
+// 反查原文与两颗主开关同构，自己也是一道闸门：关了连入参都不暴露
+const sourceChunksCapNote = computed(() =>
+  capNote(form.strategy.graph_source_chunks, '反查原文', 'graph_source_chunks'));
 
 function validateForm(): null | string {
   if (!form.name.trim()) return '请输入订阅名称';
@@ -380,9 +383,10 @@ const callableParams = computed(() => {
     list.push('retrieval_mode', 'top_k', 'score_threshold', 'vector_weight');
     // 能力开关本身也开放：订阅里开了才给，agent 逐次决定要不要启用
     if (d.strategy?.rerank) list.push('rerank');
-    if (d.strategy?.with_graph) {
-      list.push('with_graph', 'graph_depth', 'graph_scale', 'graph_source_chunks');
-    }
+    if (d.strategy?.with_graph) list.push('with_graph', 'graph_depth', 'graph_scale');
+    // 反查原文靠自己的开关开放（与 with_graph 同时开着才进 schema）
+    if (d.strategy?.with_graph && d.strategy?.graph_source_chunks)
+      list.push('graph_source_chunks');
   }
   return list;
 });
@@ -394,7 +398,10 @@ const callableParamsHint = computed(() => {
   if (d.strategyMode !== STRATEGY_CUSTOM) {
     return `调用侧只能传 ${list.join(' / ')}（检索参数都固化在订阅里）`;
   }
-  return `调用侧可传 ${list.join(' / ')}（越界会被夹到边界）`;
+  const tail = d.strategy?.rerank || d.strategy?.with_graph
+    ? '，其中 rerank / with_graph / graph_source_chunks 默认不启用，需显式传 true 才走那一路'
+    : '';
+  return `调用侧可传 ${list.join(' / ')}（数值越界会被夹到边界）${tail}`;
 });
 
 const restExample = computed(() => {
@@ -404,6 +411,10 @@ const restExample = computed(() => {
   const body: Record<string, any> = { query: '你的问题' };
   if (allowed.includes('kb_ids')) body.kb_ids = [1, 2];
   if (allowed.includes('top_k')) body.top_k = 5;
+  // 开关默认不启用，示例里显式给出 true，免得调用方以为不传也会走
+  if (allowed.includes('rerank')) body.rerank = true;
+  if (allowed.includes('with_graph')) body.with_graph = true;
+  if (allowed.includes('graph_source_chunks')) body.graph_source_chunks = true;
   return [
     `curl -X POST '${d.restUrl}' \\`,
     `  -H 'Content-Type: application/json' \\`,
@@ -664,7 +675,8 @@ onMounted(() => {
             type="warning"
             show-icon
             message="自定义传参：以下为调用方未传时的默认值，形态参数可被覆盖；重排/图谱增强
-            开关打开后会把开关本身也开放给调用方，本次要不要启用由 agent 自行决定。"
+            开关打开后会把同名入参开放给调用方，但默认不启用——rerank / with_graph /
+            graph_source_chunks 都必须由 agent 显式传 true 才走那一路。"
           />
         </div>
 
@@ -734,7 +746,7 @@ onMounted(() => {
               <span class="cap-subnote">
                 {{
                   form.strategyMode === STRATEGY_CUSTOM
-                    ? '默认值；重排模型固定取订阅里这个，调用方只能决定开不开'
+                    ? '模型固定取订阅里这个；调用方只能显式传 rerank=true 启用，不能换模型'
                     : '调用侧只读，不会出现在对外入参里'
                 }}
               </span>
@@ -767,6 +779,13 @@ onMounted(() => {
                 option-filter-prop="label"
                 allow-clear
               />
+              <span class="cap-subnote">
+                {{
+                  form.strategyMode === STRATEGY_CUSTOM
+                    ? '模型固定取订阅里这个；调用方只能显式传 with_graph=true 启用，不能换模型'
+                    : '调用侧只读，不会出现在对外入参里'
+                }}
+              </span>
             </div>
             <div class="form-item item-quarter">
               <span class="form-label">图谱深度</span>
@@ -789,13 +808,7 @@ onMounted(() => {
             <div class="form-item item-full cap-extra">
               <span class="form-label">反查原文</span>
               <Switch v-model:checked="form.strategy.graph_source_chunks" />
-              <span class="cap-subnote">
-                {{
-                  form.strategyMode === STRATEGY_CUSTOM
-                    ? '默认值；已把 graph_source_chunks 开放给调用方逐次改'
-                    : '图谱一路是否回捞原文切片'
-                }}
-              </span>
+              <span class="cap-subnote">{{ sourceChunksCapNote }}</span>
             </div>
           </div>
         </div>

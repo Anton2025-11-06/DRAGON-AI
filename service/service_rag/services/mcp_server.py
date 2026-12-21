@@ -9,8 +9,10 @@ kb_search 的入参不是固定一套，而是每次 tools/list 按当前 token 
 - 知识库范围：Agent 自选(DISCOVER) → 给 kb_ids；指定知识库(FIXED) → 不给；
 - 检索策略：固定(FIXED) → 策略类入参一个都不给（固定策略 + 指定知识库 时只剩 query）；
   自定义传参(CUSTOM) → 给 retrieval_mode/top_k/score_threshold/vector_weight；再按订阅里
-  两颗能力开关追加：配了重排 → 给 rerank，开了图谱增强 → 给 with_graph/graph_depth/
-  graph_scale/graph_source_chunks（开关是否启用由 agent 逐次自己定，不传则沿用订阅）。
+  三颗能力开关追加：配了重排 → 给 rerank，开了图谱增强 → 给 with_graph/graph_depth/
+  graph_scale，再开了反查原文 → 给 graph_source_chunks。三颗完全同构：订阅里的值只表示
+  “开放给 agent”，自定义传参下**默认不启用**，agent 必须显式传 true 才走那一路，
+  不传与传 false 等价于关掉。
 越界值在工具里统一夹到硬边界兜底；服务端 retrieve 还会按 strategy_mode 再判一次，所以
 就算调用方硬传被隐藏的参数也不会生效（裁剪只是不让它出现在 schema 里误导 agent）。
 
@@ -120,24 +122,27 @@ def get_server():
                         vector_weight: Annotated[Optional[float], Field(description=(
                             "向量路权重 0-1（HYBRID 下生效）；同上"))] = None,
                         rerank: Annotated[Optional[bool], Field(description=(
-                            "本次要不要重排；不传=沿用订阅（启用）。仅订阅配了重排模型"
-                            "且检索策略为「自定义传参」时可用"))] = None,
+                            "本次要不要重排：必须显式传 true 才重排，不传/false 都不重排。"
+                            "仅订阅配了重排模型且检索策略为「自定义传参」时可用"))] = None,
                         with_graph: Annotated[Optional[bool], Field(description=(
-                            "本次要不要走图谱增强；不传=沿用订阅（启用）。仅订阅开了图谱增强"
-                            "且检索策略为「自定义传参」时可用"))] = None,
+                            "本次要不要走图谱增强：必须显式传 true 才走，不传/false 都不走"
+                            "（走图谱会多一层抽词与问答耗时）。仅订阅开了图谱增强且策略为"
+                            "「自定义传参」时可用"))] = None,
                         graph_depth: Annotated[Optional[int], Field(description=(
                             "图谱邻域深度，允许 1-4，越界会被夹到边界；仅订阅开启图谱增强时可用"))] = None,
                         graph_scale: Annotated[Optional[int], Field(description=(
                             "图谱每路召回规模，允许 1-100；同上"))] = None,
                         graph_source_chunks: Annotated[Optional[bool], Field(description=(
-                            "图谱召回是否反查原文片段；同上"))] = None) -> str:
+                            "图谱命中是否回捞原文切片：必须显式传 true 才回捞，不传/false 都不回捞；"
+                            "仅订阅同时开了图谱增强与反查原文时可用"))] = None) -> str:
         """在知识库范围内做向量+关键词检索，返回命中片段。
 
         除 query 外的入参能不能传，由订阅的两个开关各管一段：kb_ids 只看知识库范围（仅
         「Agent 自选」接受），retrieval_mode/top_k/score_threshold/vector_weight 只看检索策略
-        （仅「自定义传参」接受）。重排与图谱增强是两颗能力开关：订阅里开了，自定义传参
-        时就把 rerank / with_graph 连同配套参数（graph_depth/graph_scale/
-        graph_source_chunks）开放出来，本次要不要启用由调用方自己定，不传则沿用订阅。
+        （仅「自定义传参」接受）。重排、图谱增强、反查原文是三颗同构的能力开关：订阅里开了，
+        自定义传参时才会把同名入参（rerank / with_graph / graph_source_chunks，外加
+        graph_depth/graph_scale）开放出来；但这三颗在自定义传参下默认不启用，要本次走那一路
+        必须显式传 true（不传等于关掉）。
         固定策略 + 指定知识库的订阅只需传 query，越界值会被夹到边界。
         """
         from service.service_rag.schemas.rag_schema import KbSubRetrieveReq
@@ -220,10 +225,12 @@ _STRATEGY_PARAMS = ("retrieval_mode", "top_k", "score_threshold", "vector_weight
 # 能力开关及其配套参数：strategy_mode=CUSTOM 且订阅里开了这项能力才一起暴露；
 # 没开就既不暴露开关本身，服务端 retrieve 也不允许调用方现场打开
 _RERANK_PARAMS = ("rerank",)
-_GRAPH_PARAMS = ("with_graph", "graph_depth", "graph_scale", "graph_source_chunks")
+_GRAPH_PARAMS = ("with_graph", "graph_depth", "graph_scale")
+# 反查原文自己也是一颗能力开关：订阅里开了才开放（没开时 agent 无权现场要求回捞原文）
+_SOURCE_PARAMS = ("graph_source_chunks",)
 # 画像拿不到时的兜底形状（全参；能不能生效仍由服务端 retrieve 判定）
 _ALL_PARAMS = (("query", "kb_ids") + _STRATEGY_PARAMS
-               + _RERANK_PARAMS + _GRAPH_PARAMS)
+               + _RERANK_PARAMS + _GRAPH_PARAMS + _SOURCE_PARAMS)
 
 # 硬边界（graph_depth/graph_scale 对齐知识库图谱的枚举上限）
 _LIMITS = {
@@ -278,8 +285,9 @@ def _allowed_params(profile: Any) -> tuple[list[str], str]:
     - kb_ids 只看「知识库范围」：Agent 自选(DISCOVER) 才给，指定知识库(FIXED) 不给；
     - 策略类入参只看「检索策略」：固定(FIXED) 一个都不给；自定义传参(CUSTOM) 才给
       retrieval_mode/top_k/score_threshold/vector_weight；
-    - 两颗能力开关看订阅自配：开了重排才给 rerank，开了图谱增强才给 with_graph 加三个图谱
-      参数（不传即沿用订阅的启用态，agent 可逐次关掉）。
+    - 三颗能力开关看订阅自配：开了重排才给 rerank，开了图谱增强才给 with_graph 加深度/规模，
+      开了反查原文才给 graph_source_chunks（三颗同构：自定义传参下都默认不启用，
+      agent 显式传 true 才走那一路）。
     所以「固定策略 + Agent 自选」回 query + kb_ids（范围由 agent 挑、参数全按订阅来），
     「固定策略 + 指定知识库」就只剩 query。
     """
@@ -298,11 +306,15 @@ def _allowed_params(profile: Any) -> tuple[list[str], str]:
                      "score_threshold/vector_weight（越界会被夹到边界）。")
         if profile.get("rerank"):
             allowed += list(_RERANK_PARAMS)
-            notes.append("订阅已配置重排，可用 rerank 决定本次要不要重排（不传=重排）。")
+            notes.append("订阅配了重排，可传 rerank=true 让本次走重排（不传/false=不重排）。")
         if profile.get("with_graph"):
             allowed += list(_GRAPH_PARAMS)
-            notes.append("订阅已开启图谱增强，可用 with_graph 决定本次要不要走图谱，"
-                         "并传 graph_depth(1-4)、graph_scale(1-100)、graph_source_chunks。")
+            notes.append("订阅开了图谱增强，可传 with_graph=true 让本次走图谱（不传/false=不走），"
+                         "并传 graph_depth(1-4)、graph_scale(1-100)。")
+            if profile.get("graph_source_chunks"):
+                allowed += list(_SOURCE_PARAMS)
+                notes.append("订阅还开了反查原文，可传 graph_source_chunks=true 让图谱一路"
+                             "回捞原文切片（不传/false=不回捞）。")
     else:
         notes.append("检索策略=固定，重排与图谱都按订阅强制启用或关闭，"
                      "不要传策略类与能力开关入参。")

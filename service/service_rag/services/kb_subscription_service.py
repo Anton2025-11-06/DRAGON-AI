@@ -32,6 +32,7 @@ from service.service_rag.models.kb_entity import KnowledgeBase
 from service.service_rag.models.kb_subscription import KbSubscription
 from service.service_rag.schemas.rag_schema import (
     KbSubKbResp, KbSubPageReq, KbSubResp, KbSubRetrieveReq, KbSubSaveReq,
+    KbSubStrategyReq,
 )
 from service.service_rag.services.kb_service import KnowledgeBaseService
 from service.service_rag.services.retrieval_service import RagRetrievalService
@@ -143,6 +144,17 @@ def _check_strategy_caps(strategy: dict) -> None:
         raise ValueError("开启图谱增强后必须选择对话模型（图谱抽词/问答要用）")
 
 
+def _strategy_payload(req: KbSubStrategyReq) -> dict:
+    """取请求里的策略字典（必须用 model_dump 而不是 dump）。
+
+    CamelModel.dump() 是给 HTTP 出参用的，会把键名转成 camelCase；而 _STRATEGY_KEYS
+    白名单是 snake_case。用 dump() 的话 with_graph/graph_depth/chat_model_id 这些
+    多词键全部命中不了白名单，直接被“越界键丢弃”静默清掉 —— 表现为页面勾了开关、
+    保存后回显又变回关闭，而且 _check_strategy_caps 也跟着形同虚设。
+    """
+    return _norm_strategy(req.model_dump())
+
+
 def _norm_scope_mode(raw: Any) -> str:
     """读取时归一（老行可能是 NULL / 脏值，一律当 FIXED，不给越权面）。"""
     code = str(raw or KB_SCOPE_FIXED).strip().upper()
@@ -176,7 +188,7 @@ class KbSubscriptionService:
         strategy_mode = str(req.strategy_mode or STRATEGY_FIXED).strip().upper()
         if strategy_mode not in STRATEGY_MODES_ALL:
             raise ValueError(f"非法策略模式：{req.strategy_mode}（可用：FIXED/CUSTOM）")
-        strategy = _norm_strategy(req.strategy.dump() if req.strategy else {})
+        strategy = _strategy_payload(req.strategy) if req.strategy else _norm_strategy({})
         if strategy_mode == STRATEGY_FIXED and not strategy:
             raise ValueError("固定策略模式必须配置检索策略参数")
         _check_strategy_caps(strategy)
@@ -276,7 +288,7 @@ class KbSubscriptionService:
             if strategy_mode not in STRATEGY_MODES_ALL:
                 raise ValueError(f"非法策略模式：{req.strategy_mode}（可用：FIXED/CUSTOM）")
             if req.strategy is not None:
-                strategy = _norm_strategy(req.strategy.dump())
+                strategy = _strategy_payload(req.strategy)
             else:
                 strategy = _norm_strategy(row.strategy)
             if strategy_mode == STRATEGY_FIXED and not strategy:
@@ -380,17 +392,24 @@ class KbSubscriptionService:
             return caller if caller is not None else strat.get(key)
 
         def resolve_gate(key: str, caller: Any) -> bool:
-            """能力开关（重排 / 图谱增强）：订阅没开这项能力，调用方就无权现场打开。
+            """能力开关（重排 / 图谱增强 / 反查原文）：订阅没开这项能力，调用方就无权现场打开。
 
-            固定策略一律按订阅值；自定义传参下调用方不传=沿用订阅（启用），传了才覆盖。
-            配套模型 id 始终取订阅里的（_check_strategy_caps 已保证开关开了就有模型）。
+            固定策略一律按订阅值（开了就是强制启用，关不掉）；自定义传参下这颗开关
+            只表示“把这项能力开放给调用方”，**默认不启用** —— agent 必须显式传 true
+            才走这一路（传 false 或不传都不走），免得调用方什么都不知道就被拖进重排/
+            图谱/反查原文的耗时与成本里。三颗开关同构：订阅里的值 = 开不开放，调用方
+            传不传 = 本次要不要用。配套模型 id 始终取订阅里的（_check_strategy_caps 已保证
+            开关开了就有模型）。
             """
             if fixed or not strat.get(key):
                 return bool(strat.get(key))
-            return bool(caller) if caller is not None else True
+            return bool(caller)
 
         rerank = resolve_gate("rerank", req.rerank)
         with_graph = resolve_gate("with_graph", req.with_graph)
+        # 反查原文与两颗主开关完整同口径：订阅里开了才开放，开了也只是“能让 agent 选”，
+        # 自定义传参下不传依旧不反查（没开图谱时这项本来就走不到，不影响）
+        graph_source_chunks = resolve_gate("graph_source_chunks", req.graph_source_chunks)
         if with_graph and not int(resolve("chat_model_id", None) or 0):
             raise ValueError("订阅开启了图谱增强但未配置对话模型，请在订阅策略里选择对话模型")
 
@@ -406,7 +425,7 @@ class KbSubscriptionService:
             chat_model_id=int(resolve("chat_model_id", None) or 0),
             graph_depth=resolve("graph_depth", req.graph_depth),
             graph_scale=resolve("graph_scale", req.graph_scale),
-            graph_source_chunks=bool(resolve("graph_source_chunks", req.graph_source_chunks)),
+            graph_source_chunks=graph_source_chunks,
             metadata_filters=None if fixed else (req.metadata_filters or None),
             authorized_kb_ids=None)
 
@@ -457,9 +476,9 @@ class KbSubscriptionService:
     async def tool_profile(sub_token: str) -> Optional[dict]:
         """给 MCP list_tools 用：回当前 token 对应订阅的入参开关（拿不到回 None）。
 
-        只回“形状”不回数据：kb_scope_mode 决定要不要暴露 kb_ids，strategy_mode
-        决定要不要暴露检索策略参数；strategy.rerank / strategy.with_graph 是两颗能力
-        开关，开了才把开关本身（rerank / with_graph）连同配套参数一起开放给调用方。
+        三颗开关（rerank / with_graph / graph_source_chunks）完整同构：订阅里的值决定
+        “开不开放给调用方”，自定义传参下都是“只开放、默认不启用”，agent 显式传 true 才走那一路，
+        所以画像得把三颗都回出去（mcp_server 据此决定 graph_source_chunks 进不进 schema）。
         """
         token = str(sub_token or "").strip()
         if not token:
@@ -476,6 +495,7 @@ class KbSubscriptionService:
             "strategy_mode": str(row.strategy_mode or STRATEGY_FIXED).strip().upper(),
             "with_graph": bool(strat.get("with_graph")),
             "rerank": bool(strat.get("rerank")),
+            "graph_source_chunks": bool(strat.get("graph_source_chunks")),
         }
 
     @staticmethod
