@@ -65,6 +65,9 @@ import {
   KbSubPage,
   KBSUB_STATUS_COLORS,
   KBSUB_STATUS_LABELS,
+  KB_SCOPE_DISCOVER,
+  KB_SCOPE_FIXED,
+  KB_SCOPE_OPTIONS,
   RETRIEVE_MODE_OPTIONS,
   SetKbSubStatus,
   STRATEGY_CUSTOM,
@@ -164,6 +167,7 @@ const form = reactive<{
   name: string;
   description: string;
   kbIds: number[];
+  kbScopeMode: string;
   exposeTypes: string[];
   strategyMode: string;
   strategy: KbSubStrategy;
@@ -172,6 +176,7 @@ const form = reactive<{
   name: '',
   description: '',
   kbIds: [],
+  kbScopeMode: KB_SCOPE_FIXED,
   exposeTypes: [EXPOSE_REST],
   strategyMode: STRATEGY_FIXED,
   strategy: emptyStrategy(),
@@ -185,11 +190,14 @@ const kbSelectOptions = computed(() =>
   })),
 );
 
-// 开放库里是否存在 doc 型（图谱增强只对 doc 型生效，非 doc 型把图谱那一路置灰）
-const graphAvailable = computed(() =>
-  form.kbIds.some(
-    (id) => kbOptions.value.find((o) => o.id === id)?.kbType === 'doc',
-  ),
+// 开放库里是否存在 doc 型（图谱增强只对 doc 型生效，非 doc 型把图谱那一路置灰）；
+// DISCOVER 模式下库范围由 agent 运行时自选，无法预判 doc 型，因此不做置灰
+const graphAvailable = computed(
+  () =>
+    form.kbScopeMode === KB_SCOPE_DISCOVER ||
+    form.kbIds.some(
+      (id) => kbOptions.value.find((o) => o.id === id)?.kbType === 'doc',
+    ),
 );
 
 async function loadOptions() {
@@ -214,6 +222,7 @@ function resetForm() {
   form.name = '';
   form.description = '';
   form.kbIds = [];
+  form.kbScopeMode = KB_SCOPE_FIXED;
   form.exposeTypes = [EXPOSE_REST];
   form.strategyMode = STRATEGY_FIXED;
   form.strategy = emptyStrategy();
@@ -230,6 +239,7 @@ function fillFromResp(row: KbSubResp) {
   form.name = row.name;
   form.description = row.description ?? '';
   form.kbIds = [...row.kbIds];
+  form.kbScopeMode = row.kbScopeMode || KB_SCOPE_FIXED;
   form.exposeTypes = [...row.exposeTypes];
   form.strategyMode = row.strategyMode || STRATEGY_FIXED;
   // 后端策略键是 snake_case，回填时补齐缺省，避免编辑保存把没展示的字段清掉
@@ -250,7 +260,9 @@ async function openEdit(row: KbSubResp) {
 
 function validateForm(): null | string {
   if (!form.name.trim()) return '请输入订阅名称';
-  if (form.kbIds.length === 0) return '请至少选择一个开放的知识库';
+  // DISCOVER 模式库范围由 agent 运行时自选，kb_ids 可留空；FIXED 必须至少选一个
+  if (form.kbScopeMode !== KB_SCOPE_DISCOVER && form.kbIds.length === 0)
+    return '定死开放范围下请至少选择一个知识库';
   if (form.exposeTypes.length === 0) return '请至少选择一种暴露方式（REST / MCP）';
   if (form.strategyMode === STRATEGY_FIXED) {
     const s = form.strategy;
@@ -278,6 +290,7 @@ async function onSubmit() {
       name: form.name.trim(),
       description: form.description.trim() || undefined,
       kbIds: form.kbIds,
+      kbScopeMode: form.kbScopeMode,
       exposeTypes: form.exposeTypes,
       strategyMode: form.strategyMode,
       strategy,
@@ -365,7 +378,16 @@ const restExample = computed(() => {
     `curl -X POST '${d.restUrl}' \\`,
     `  -H 'Content-Type: application/json' \\`,
     `  -H 'X-Sub-Token: ${d.subToken}' \\`,
-    `  -d '{"query":"你的问题","top_k":5}'`,
+    `  -d '{"query":"你的问题","kb_ids":[1,2],"top_k":5}'`,
+  ].join('\n');
+});
+
+const restListExample = computed(() => {
+  const d = detail.value;
+  if (!d?.restListUrl) return '';
+  return [
+    `curl -X GET '${d.restListUrl}' \\`,
+    `  -H 'X-Sub-Token: ${d.subToken}'`,
   ].join('\n');
 });
 
@@ -447,13 +469,21 @@ onMounted(() => {
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'kbNames'">
             <Space :size="4" wrap>
+              <Tag v-if="record.kbScopeMode === 'DISCOVER'" color="cyan">Agent 自选</Tag>
               <Tag v-for="(n, i) in (record.kbNames || []).slice(0, 3)" :key="i">
                 {{ n }}
               </Tag>
               <span v-if="(record.kbNames || []).length > 3" class="more-hint">
                 +{{ record.kbNames.length - 3 }}
               </span>
-              <span v-if="(record.kbNames || []).length === 0">—</span>
+              <span
+                v-if="
+                  (record.kbNames || []).length === 0 &&
+                  record.kbScopeMode !== 'DISCOVER'
+                "
+              >
+                —
+              </span>
             </Space>
           </template>
           <template v-else-if="column.key === 'exposeTypes'">
@@ -550,16 +580,36 @@ onMounted(() => {
             />
           </div>
           <div class="form-item item-full">
-            <span class="form-label">开放的知识库 <b class="req">*</b></span>
+            <span class="form-label">知识库范围</span>
+            <Radio.Group
+              v-model:value="form.kbScopeMode"
+              :options="KB_SCOPE_OPTIONS"
+              option-type="button"
+              button-style="solid"
+            />
+          </div>
+          <div class="form-item item-full">
+            <span class="form-label">
+              开放的知识库
+              <b v-if="form.kbScopeMode !== KB_SCOPE_DISCOVER" class="req">*</b>
+            </span>
             <Select
               v-model:value="form.kbIds"
               mode="multiple"
               :options="kbSelectOptions"
-              placeholder="仅可选你有使用权限的知识库"
+              :placeholder="
+                form.kbScopeMode === KB_SCOPE_DISCOVER
+                  ? '选填：作为 agent 的默认提示，agent 仍可在你可见库内自选'
+                  : '仅可选你有使用权限的知识库'
+              "
               class="grow"
               show-search
               option-filter-prop="label"
             />
+            <div v-if="form.kbScopeMode === KB_SCOPE_DISCOVER" class="scope-hint">
+              Agent 自选模式：外部 agent 先用 MCP 工具 list_knowledge_bases 拿到你有权限的
+              知识库（名称 + 用途边界），检索时自己传 kb_ids 指定范围，不再被这里勾选的库定死。
+            </div>
           </div>
           <div class="form-item item-half">
             <span class="form-label">暴露方式 <b class="req">*</b></span>
@@ -712,8 +762,11 @@ onMounted(() => {
           </p>
           <div class="detail-meta">
             <div><span>策略模式</span><strong>{{ detail.strategyMode === 'FIXED' ? '固定策略' : '自定义传参' }}</strong></div>
+            <div><span>知识库范围</span><strong>{{ detail.kbScopeMode === 'DISCOVER' ? 'Agent 自选' : '定死开放' }}</strong></div>
             <div><span>限流/次分</span><strong>{{ detail.rateLimit > 0 ? detail.rateLimit : '不限' }}</strong></div>
             <div><span>累计调用</span><strong>{{ detail.totalCalls }}</strong></div>
+          </div>
+          <div class="detail-meta">
             <div><span>创建时间</span><strong>{{ detail.createTime || '—' }}</strong></div>
           </div>
           <div class="kb-line">
@@ -738,12 +791,26 @@ onMounted(() => {
         <section v-if="detail.exposeTypes.includes('REST')" class="detail-block">
           <div class="field-title">REST 接口（POST，token 走请求头 X-Sub-Token）</div>
           <div class="copy-row">
+            <span class="url-tag">检索</span>
             <Input :value="detail.restUrl" readonly />
             <Button @click="copyText(detail.restUrl)">
               <template #icon><CopyOutlined /></template>
               复制
             </Button>
           </div>
+          <div v-if="detail.restListUrl" class="copy-row">
+            <span class="url-tag">库列表</span>
+            <Input :value="detail.restListUrl" readonly />
+            <Button @click="copyText(detail.restListUrl)">
+              <template #icon><CopyOutlined /></template>
+              复制
+            </Button>
+          </div>
+          <p class="hint">
+            先 GET <code>subscription-kb-list</code> 拿有权知识库（id/名称/用途边界），
+            再 POST <code>subscription-retrieve</code> 传 <code>kb_ids</code> 指定本次范围（与 MCP 同款）。
+          </p>
+          <pre v-if="restListExample" class="code-block">{{ restListExample }}</pre>
           <pre v-if="restExample" class="code-block">{{ restExample }}</pre>
         </section>
 
@@ -767,7 +834,8 @@ onMounted(() => {
           </div>
           <p class="hint">
             token 优先走请求头 <code>X-Sub-Token</code>，亦可内嵌在 URL 的 <code>?token=</code>。
-            MCP 客户端暴露的工具为 <code>kb_search</code>。
+            MCP 客户端暴露的工具为 <code>list_knowledge_bases</code>（列出有权知识库与用途边界）
+            与 <code>kb_search</code>（可传 <code>kb_ids</code> 自选本次检索范围）。
           </p>
           <pre v-if="mcpConfig" class="code-block">{{ mcpConfig }}</pre>
         </section>
@@ -793,6 +861,17 @@ onMounted(() => {
 .more-hint {
   color: #999;
   font-size: 12px;
+}
+
+.scope-hint {
+  color: #8c6d1f;
+  background: #fffbe6;
+  border: 1px solid #ffe58f;
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 4px;
 }
 
 .sub-form .form-grid {

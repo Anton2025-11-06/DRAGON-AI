@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
-"""知识库订阅 MCP server：把订阅的检索能力对外暴露成一个 MCP 工具（kb_search）。
+"""知识库订阅 MCP server：把订阅的检索能力对外暴露成两颗 MCP 工具（list_knowledge_bases + kb_search）。
+
+list_knowledge_bases 回「有权知识库列表（id/名称/用途边界）」，kb_search 接受调用方传的
+kb_ids 自行指定本次检索范围：订阅为 DISCOVER 模式时范围不被用户配置定死。
 
 对外经网关转发（``/api/rag/mcp*`` 剥服务名后落到本模块挂载的两颗子应用）：
 - Streamable HTTP：``/api/rag/mcp/?token=``    →  下游 mount ``/mcp``（子路 ``/``，故带尾斜杠）
@@ -14,7 +17,7 @@ token 传递口径（调用侧不带登录态）：
 - 回落 query ``?token=`` / ``?sub_token=``（streamable 单次请求够用；SSE 因 message POST
   由服务端生成地址、query 不随行，故 SSE 更依赖 header，客户端配置里带上即可）。
 一个挂载级 ASGI 中间件把解析到的 token 写进 contextvar，tool 执行时读取，据此调
-KbSubscriptionService.retrieve（按 owner 实时 ACL 检索）。
+KbSubscriptionService.retrieve / discover（按 owner 实时 ACL 检索与库发现）。
 
 SDK 兼容：mcp 1.x 是 ``mcp.server.fastmcp.FastMCP``，mcp 2.x 改名 ``mcp.server.mcpserver.MCPServer``；
 两颗都有 tool()/sse_app()/streamable_http_app()，这里按可用性择一导入。
@@ -59,14 +62,43 @@ def get_server():
     server = cls(
         "kb-subscription",
         instructions="按订阅配置检索知识库：调用前需在 URL(query token=) 或请求头"
-                     "(X-Sub-Token) 携带订阅 token；工具会在订阅开放的知识库范围内检索。")
+                     "(X-Sub-Token) 携带订阅 token。可先调 list_knowledge_bases 拿到有权"
+                     "知识库列表（id/名称/用途边界），再调 kb_search 并传 kb_ids 自行指定"
+                     "本次检索范围（订阅为 DISCOVER 模式时范围不被定死）。")
 
     @server.tool()
-    async def kb_search(query: str, top_k: Optional[int] = None,
+    async def list_knowledge_bases() -> str:
+        """列出当前 token 有权检索的知识库（id、名称、用途边界、文档数）。
+
+        agent 先调这颗拿到「有权知识库列表」与每个库的用途描述，再据此在 kb_search
+        里传 kb_ids 指定本次要搜哪些库（而不是被订阅预先定死）。
+        订阅为 DISCOVER 模式时这里回的是创建人当前可见的全部库；FIXED 模式回订阅开放库。
+        """
+        from service.service_rag.services.kb_subscription_service import KbSubscriptionService
+
+        token = _SUB_TOKEN.get()
+        if not token:
+            return "错误：缺少订阅 token（请在 URL 的 token= 参数或 X-Sub-Token 请求头携带）"
+        kbs = await KbSubscriptionService.discover(token)
+        if not kbs:
+            return "当前没有可检索的知识库（订阅可能未开放库，或创建人已失去所有库权限）"
+        lines = [f"可检索知识库共 {len(kbs)} 个（kb_search 传 kb_ids 指定本次范围）："]
+        for kb in kbs:
+            desc = (kb.get("description") or "").strip() or "（未填写用途）"
+            lines.append(
+                f"- kb_id={kb.get('kbId')} | {kb.get('name')} | 类型={kb.get('kbType')} | "
+                f"文档数={kb.get('docCount')} | 用途：{desc}")
+        return "\n".join(lines)
+
+    @server.tool()
+    async def kb_search(query: str, kb_ids: Optional[list[int]] = None,
+                        top_k: Optional[int] = None,
                         score_threshold: Optional[float] = None) -> str:
-        """在订阅开放的知识库范围内做向量+关键词检索，返回命中片段 JSON 文本。
+        """在知识库范围内做向量+关键词检索，返回命中片段。
 
         :param query: 检索问题/关键词
+        :param kb_ids: 本次指定的知识库 id 列表（先用 list_knowledge_bases 获取）；
+                       DISCOVER 模式不传则搜创建人全部可见库，FIXED 模式只在订阅开放库内取交集
         :param top_k: 召回条数（仅当订阅为「允许调用方传参」时生效）
         :param score_threshold: 相似度阈值（同上）
         """
@@ -76,7 +108,8 @@ def get_server():
         token = _SUB_TOKEN.get()
         if not token:
             return "错误：缺少订阅 token（请在 URL 的 token= 参数或 X-Sub-Token 请求头携带）"
-        req = KbSubRetrieveReq(query=query, top_k=top_k, score_threshold=score_threshold)
+        req = KbSubRetrieveReq(query=query, kb_ids=kb_ids,
+                               top_k=top_k, score_threshold=score_threshold)
         data = await KbSubscriptionService.retrieve(token, req)
         hits = data.get("hits") or []
         lines = [f"命中 {len(hits)} 条；知识库范围 {data.get('kbIds')}"]

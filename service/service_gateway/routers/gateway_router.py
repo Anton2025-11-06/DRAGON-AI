@@ -98,10 +98,11 @@ async def proxy(service_name: str, path: str, request: Request):
     if service_name == "service_workflow" and request.headers.get("X-Workflow-Token"):
         return await workflow_api_proxy(request, path, url, headers, body)
 
-    # ===== 知识库订阅：REST 调用线（subscription-retrieve）+ MCP 线（mcp / mcp-sse）=====
-    # 两条线都无登录态，凭 sub_token 鉴权 + QPS 限流后转发到 service_rag（下游按 owner ACL 检索）。
+    # ===== 知识库订阅：REST 调用线（subscription-retrieve 检索 / subscription-kb-list 库发现）
+    # + MCP 线（mcp / mcp-sse）=====
+    # 都无登录态，凭 sub_token 鉴权 + QPS 限流后转发到 service_rag（下游按 owner ACL 检索）。
     if service_name == "service_rag" and (
-            path.startswith("subscription-retrieve") or path.startswith("mcp")):
+            path.startswith("subscription-") or path.startswith("mcp")):
         return await kb_sub_proxy(request, path, url, headers, body)
 
     return await forward_downstream(request, url, headers, body)

@@ -53,9 +53,10 @@ class TokenCheckMiddleware(BaseHTTPMiddleware):
         # 统一鉴权（gateway_router 校验 Redis 配置 + QPS 限流，无效 key 返回 401/403）
         if path.startswith("/api/workflow/") and request.headers.get("X-Workflow-Token"):
             return await call_next(request)
-        # 知识库订阅 REST 调用线：第三方携带 X-Sub-Token（无登录态），同样放行到网关
-        # 统一鉴权（gateway_router 校验 Redis 订阅配置 + QPS 限流）
-        if path.startswith("/api/rag/subscription-retrieve") and request.headers.get("X-Sub-Token"):
+        # 知识库订阅 REST 调用线（/subscription-retrieve 检索 + /subscription-kb-list 库发现）：
+        # 第三方携带 X-Sub-Token（无登录态），同样放行到网关统一鉴权
+        # （gateway_router 校验 Redis 订阅配置 + QPS 限流）
+        if path.startswith("/api/rag/subscription-") and request.headers.get("X-Sub-Token"):
             return await call_next(request)
         # 知识库订阅 MCP：SSE/Streamable 调用不带登录态，token 走 header/query，
         # 一律放行到网关 kb_sub_proxy 鉴权（路径前缀 /api/rag/mcp 已覆盖 mcp 与 mcp-sse）

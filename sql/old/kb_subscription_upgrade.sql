@@ -9,6 +9,7 @@
 --
 -- 本次新增：把「某 owner 的知识库检索能力」对外暴露成 REST/MCP 的订阅配置。
 --   ① 建表 tb_kb_subscription（token 不过期，只认 ACTIVE/REVOKED）
+--      + 补列 kb_scope_mode（FIXED=定死开放范围 / DISCOVER=agent 自选范围）
 --   ② 知识库目录下加「知识订阅」页面菜单（sort=5）
 --   ③ 该页下加 4 个按钮权限点 ai:kb:sub:list/add/edit/delete
 --   ④ ADMIN 补授权
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS `tb_kb_subscription` (
     `name`           VARCHAR(128) NOT NULL COMMENT '订阅名称',
     `sub_token`      VARCHAR(64)  NOT NULL COMMENT '对外调用 token（kb_ 前缀，不过期）',
     `kb_ids`         JSON         COMMENT '开放的知识库 id 列表 [kb_id,...]',
+    `kb_scope_mode`  VARCHAR(16)  NOT NULL DEFAULT 'FIXED' COMMENT 'FIXED=定死开放范围(限 kb_ids) / DISCOVER=agent 自选(owner 可见库)',
     `expose_types`   JSON         COMMENT '暴露方式 [REST,MCP]',
     `strategy_mode`  VARCHAR(16)  NOT NULL DEFAULT 'FIXED' COMMENT 'FIXED=固定策略 CUSTOM=允许调用方传参',
     `strategy`       JSON         COMMENT '检索策略参数快照 {retrievalMode,topK,scoreThreshold,withGraph,...}',
@@ -41,6 +43,18 @@ CREATE TABLE IF NOT EXISTS `tb_kb_subscription` (
     UNIQUE KEY `uk_kb_sub_token` (`sub_token`),
     KEY `idx_kb_sub_owner` (`created_by`, `is_deleted`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='知识订阅表（对外暴露检索能力）';
+
+-- ---------------------------------------------------------------------
+-- ①-b 补列 kb_scope_mode（MySQL 的 ADD COLUMN 不支持 IF NOT EXISTS，
+--      用信息模式预检查 + prepared 语句幂等；表早已建好但缺这列时补上）
+-- ---------------------------------------------------------------------
+SET @col_exists = (SELECT COUNT(*) FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tb_kb_subscription'
+      AND COLUMN_NAME = 'kb_scope_mode');
+SET @ddl = IF(@col_exists = 0,
+    'ALTER TABLE `tb_kb_subscription` ADD COLUMN `kb_scope_mode` VARCHAR(16) NOT NULL DEFAULT ''FIXED'' COMMENT ''FIXED=定死开放范围(限 kb_ids) / DISCOVER=agent 自选(owner 可见库)'' AFTER `kb_ids`',
+    'SELECT 1');
+PREPARE stmt FROM @ddl; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 
 -- ---------------------------------------------------------------------
 -- ② 知识库目录 id（老库里应已存在「知识库」一级目录）

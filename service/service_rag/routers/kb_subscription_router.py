@@ -91,7 +91,32 @@ async def delete(request: Request, sub_id: int):
     return ApiResponse.success(message="删除成功")
 
 
+def _read_sub_token(request: Request) -> str:
+    """从请求头取订阅 token（REST 调用线共用）：X-Sub-Token 优先，兼容 Bearer 前缀。
+
+    token 只从 header 取，不接受 body/query 里塞 token——保证网关那侧的 header 鉴权不可绕过。
+    """
+    sub_token = (request.headers.get("X-Sub-Token") or "").strip()
+    if sub_token.lower().startswith("bearer "):
+        sub_token = sub_token[7:].strip()
+    if not sub_token:
+        raise ValueError("缺少订阅 token（请在请求头携带 X-Sub-Token）")
+    return sub_token
+
+
 # ==================== 二、调用线（REST，机器通道） ====================
+
+@invoke_router.get("/subscription-kb-list", summary="凭订阅 token 列出有权知识库（REST，GET）")
+async def subscription_kb_list(request: Request):
+    """第三方拿 X-Sub-Token 调用：回「有权知识库列表（id/名称/用途边界）」。
+
+    与 MCP 工具 list_knowledge_bases 同款发现能力：授权域与检索同口径（FIXED=订阅开放库，
+    DISCOVER=owner 实时可见库）。调用方据此拿到 kb_id 后，再 POST /subscription-retrieve 传
+    kb_ids 自行指定本次检索范围（DISCOVER 模式范围不被订阅定死）。
+    """
+    sub_token = _read_sub_token(request)
+    return ApiResponse.success(data=await KbSubscriptionService.discover(sub_token))
+
 
 @invoke_router.post("/subscription-retrieve", summary="凭订阅 token 检索（REST，POST）")
 async def subscription_retrieve(request: Request, body: KbSubRetrieveReq):
@@ -100,10 +125,6 @@ async def subscription_retrieve(request: Request, body: KbSubRetrieveReq):
     token 只从 header 取（REST 口径），不落到 KbSubRetrieveReq 里——避免调用方把 token
     塞进 body 绕过网关的 header 校验。
     """
-    sub_token = (request.headers.get("X-Sub-Token") or "").strip()
-    if sub_token.lower().startswith("bearer "):
-        sub_token = sub_token[7:].strip()
-    if not sub_token:
-        raise ValueError("缺少订阅 token（请在请求头携带 X-Sub-Token）")
+    sub_token = _read_sub_token(request)
     data = await KbSubscriptionService.retrieve(sub_token, body)
     return ApiResponse.success(data=data)

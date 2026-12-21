@@ -692,6 +692,9 @@ class KbSubSaveReq(CamelModel):
     """新建/修改知识订阅（同一个模型）。
 
     - kb_ids：开放的知识库范围（必须是订阅人 ACTION_USE 可见的库，创建/修改时校验）；
+      kb_scope_mode=FIXED 时必填（这份就是调用侧可用的全部范围）；
+      kb_scope_mode=DISCOVER 时可留空（调用时由 agent 在 owner 可见库内自选）；
+    - kb_scope_mode：FIXED=定死开放范围（限定在 kb_ids）；DISCOVER=agent 自选（不受 kb_ids 定死）；
     - expose_types：暴露方式子集，取值 REST / MCP（至少选一个）；
     - strategy_mode：FIXED=订阅里配死策略；CUSTOM=允许调用方传参覆盖；
     - strategy：FIXED 时必填（这份就是调用侧用的参数），CUSTOM 时作为「调用方没传时的默认」。
@@ -700,6 +703,7 @@ class KbSubSaveReq(CamelModel):
     name: str = Field(..., min_length=1, max_length=128, description="订阅名称")
     description: Optional[str] = Field(None, max_length=500, description="备注")
     kb_ids: list[int] = Field(default_factory=list, description="开放的知识库 id 列表")
+    kb_scope_mode: str = Field("FIXED", description="FIXED=定死开放范围 / DISCOVER=agent 自选范围")
     expose_types: list[str] = Field(default_factory=lambda: ["REST"],
                                    description="暴露方式 [REST,MCP]")
     strategy_mode: str = Field("FIXED", description="FIXED=固定策略 / CUSTOM=允许调用方传参")
@@ -733,7 +737,9 @@ class KbSubRetrieveReq(CamelModel):
     top_k: Optional[int] = Field(None, ge=1, le=100, description="召回条数（CUSTOM 才可覆盖）")
     score_threshold: Optional[float] = Field(None, ge=0, le=1, description="相似度阈值")
     retrieval_mode: Optional[str] = Field(None, description="VECTOR/KEYWORD/HYBRID")
-    kb_ids: Optional[list[int]] = Field(None, description="本次限定的库（必须在订阅开放范围内）")
+    kb_ids: Optional[list[int]] = Field(
+        None, description="本次限定的库：FIXED 必须在订阅开放范围内；"
+                          "DISCOVER 在 owner 可见库内自选（不传则搜全部授权域）")
     with_graph: Optional[bool] = Field(None, description="图谱增强开关")
     graph_depth: Optional[int] = Field(None, ge=1, le=4, description="图谱邻域深度")
     graph_scale: Optional[int] = Field(None, ge=1, le=100, description="图谱每路召回规模")
@@ -748,6 +754,7 @@ class KbSubResp(CamelModel):
     description: Optional[str] = None
     sub_token: str = ""
     kb_ids: list[int] = Field(default_factory=list)
+    kb_scope_mode: str = "FIXED"
     expose_types: list[str] = Field(default_factory=list)
     strategy_mode: str = "FIXED"
     strategy: dict = Field(default_factory=dict)
@@ -762,6 +769,8 @@ class KbSubResp(CamelModel):
     kb_names: list[str] = Field(default_factory=list)
     # REST/MCP 调用地址示例（后端按当前请求 host 拼好，前端直接复制）
     rest_url: Optional[str] = None
+    # REST 库发现端点（GET，拿有权知识库列表；与 MCP list_knowledge_bases 同款）
+    rest_list_url: Optional[str] = None
     mcp_urls: dict = Field(default_factory=dict)
 
 
@@ -775,6 +784,22 @@ class KbSubCreateResp(CamelModel):
     mcp_urls: dict = Field(default_factory=dict)
 
 
+class KbSubKbResp(CamelModel):
+    """订阅发现接口回给调用方的单个知识库（名称 + 用途边界，供 agent 自行定检索范围）。
+
+    这是 MCP tool / REST discovery 共用的形状：agent 先拿到「有权知识库列表」与每个库的
+    用途描述，再在检索时自己传 kb_ids 指定本次范围，而不是被订阅配死。
+    """
+
+    kb_id: int = 0
+    name: str = ""
+    # 用途边界：知识库自己的 description（建库时必填，就是给 agent 选库用的语义锚点）
+    description: Optional[str] = None
+    kb_type: Optional[str] = None
+    doc_count: int = 0
+    graph_enabled: bool = False
+
+
 __all__ = [
     "CamelModel", "PageReq", "IdsReq",
     "KbPageReq", "KbSaveReq", "KnowledgeBaseResp",
@@ -786,5 +811,5 @@ __all__ = [
     "EvalPairReq", "EvalRunCreateReq", "EvalRunPageReq", "EvalItemResp", "EvalRunResp",
     "RuntimeConfigResp",
     "KbSubStrategyReq", "KbSubSaveReq", "KbSubPageReq", "KbSubStatusReq",
-    "KbSubRetrieveReq", "KbSubResp", "KbSubCreateResp",
+    "KbSubRetrieveReq", "KbSubResp", "KbSubCreateResp", "KbSubKbResp",
 ]

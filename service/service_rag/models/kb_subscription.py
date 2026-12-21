@@ -33,6 +33,11 @@ class KbSubscription(Base):
     # 开放的知识库范围（订阅作者的可见库子集）：[kb_id, ...]
     kb_ids: Mapped[Optional[list]] = mapped_column(JSON, nullable=True,
                                                    comment="开放的知识库 id 列表")
+    # 知识库范围模式：FIXED=用订阅里配死的 kb_ids；DISCOVER=agent 自选（授权域=owner 实时可见库，
+    # kb_ids 可留空；调用时由 agent 传 kb_ids 指定本次范围，仍受 owner ACL 兼底）
+    kb_scope_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="FIXED",
+        comment="FIXED=定死开放范围 / DISCOVER=agent 自选范围")
     # 暴露方式：REST / MCP（可多选，存 ["REST","MCP"]；REST 走 POST，MCP 走 SSE/Streamable）
     expose_types: Mapped[Optional[list]] = mapped_column(JSON, nullable=True,
                                                          comment="暴露方式 [REST,MCP]")

@@ -31,7 +31,7 @@ from common.common_redis.redis import client
 from service.service_rag.models.kb_entity import KnowledgeBase
 from service.service_rag.models.kb_subscription import KbSubscription
 from service.service_rag.schemas.rag_schema import (
-    KbSubPageReq, KbSubResp, KbSubRetrieveReq, KbSubSaveReq,
+    KbSubKbResp, KbSubPageReq, KbSubResp, KbSubRetrieveReq, KbSubSaveReq,
 )
 from service.service_rag.services.kb_service import KnowledgeBaseService
 from service.service_rag.services.retrieval_service import RagRetrievalService
@@ -44,6 +44,10 @@ EXPOSE_TYPES_ALL = [EXPOSE_REST, EXPOSE_MCP]
 STRATEGY_FIXED = "FIXED"
 STRATEGY_CUSTOM = "CUSTOM"
 STRATEGY_MODES_ALL = [STRATEGY_FIXED, STRATEGY_CUSTOM]
+# 知识库范围模式：FIXED=只在订阅配死的 kb_ids 内检索；DISCOVER=agent 在 owner 可见库内自选
+KB_SCOPE_FIXED = "FIXED"
+KB_SCOPE_DISCOVER = "DISCOVER"
+KB_SCOPE_MODES_ALL = [KB_SCOPE_FIXED, KB_SCOPE_DISCOVER]
 # 订阅行内 strategy 的合法键（白名单，越界键直接丢，避免脏 JSON 进检索链路）
 _STRATEGY_KEYS = (
     "retrieval_mode", "top_k", "score_threshold", "vector_weight", "rerank",
@@ -118,6 +122,21 @@ def _pick_expose(raw: Any) -> list[str]:
     return out
 
 
+def _check_scope_mode(raw: Any) -> str:
+    """知识库范围模式校验（非法直接拒绝，空值兜底 FIXED，与旧行为向后兼容）。"""
+    code = str(raw or KB_SCOPE_FIXED).strip().upper()
+    if code not in KB_SCOPE_MODES_ALL:
+        raise ValueError(
+            f"非法知识库范围模式：{raw}（可用：{KB_SCOPE_FIXED}/{KB_SCOPE_DISCOVER}）")
+    return code
+
+
+def _norm_scope_mode(raw: Any) -> str:
+    """读取时归一（老行可能是 NULL / 脏值，一律当 FIXED，不给越权面）。"""
+    code = str(raw or KB_SCOPE_FIXED).strip().upper()
+    return code if code in KB_SCOPE_MODES_ALL else KB_SCOPE_FIXED
+
+
 class KbSubscriptionService:
     """知识订阅门面（全静态方法，与其它 rag service 调用口径一致）"""
 
@@ -133,9 +152,12 @@ class KbSubscriptionService:
         name = (req.name or "").strip()
         if not name:
             raise ValueError("订阅名称不能为空")
+        kb_scope_mode = _check_scope_mode(req.kb_scope_mode)
         kb_ids = _pick_kb_ids(req.kb_ids)
-        if not kb_ids:
-            raise ValueError("请至少选择一个开放的知识库")
+        # FIXED 模式下 kb_ids 就是调用侧可用的全部范围，必须非空；
+        # DISCOVER 模式不受 kb_ids 定死（可留空，调用时 agent 在 owner 可见库内自选）
+        if kb_scope_mode == KB_SCOPE_FIXED and not kb_ids:
+            raise ValueError("定死开放范围模式下请至少选择一个知识库")
         expose_types = _pick_expose(req.expose_types)
         if not expose_types:
             raise ValueError("请至少选择一种暴露方式（REST / MCP）")
@@ -149,7 +171,8 @@ class KbSubscriptionService:
         user_id = int(login_user.get("user_id") or 0)
         dept_id = int(login_user.get("dept_id") or 0)
         async with mysql_client.get_session() as session:
-            # 卡开放范围：逐个库确认订阅人当前有 use 权（不在可见集合里直接拒绝）
+            # 卡开放范围：不论哪种模式，显式勾选的库都必须在订阅人可见集合里（DISCOVER 下预置的
+            # kb_ids 只是默认提示，越权库同样拒绝，避免把看不见的库写进配置）
             visible = set(await KnowledgeBaseService.visible_ids(
                 login_user, session=session, action=ACTION_USE))
             outside = [i for i in kb_ids if i not in visible]
@@ -164,6 +187,7 @@ class KbSubscriptionService:
             sub_token = "kb_" + secrets.token_urlsafe(24)
             row = KbSubscription(
                 name=name, sub_token=sub_token, kb_ids=kb_ids,
+                kb_scope_mode=kb_scope_mode,
                 expose_types=expose_types, strategy_mode=strategy_mode,
                 strategy=strategy, rate_limit=int(req.rate_limit or 0),
                 status="ACTIVE", description=req.description,
@@ -174,8 +198,8 @@ class KbSubscriptionService:
             await session.commit()
             await _sync_redis_config(sub_token, _row_config(row))
 
-        log.info("知识订阅已创建: id={} name={} owner={} kb={} expose={}",
-                 sub_id, name, user_id, kb_ids, expose_types)
+        log.info("知识订阅已创建: id={} name={} owner={} kb={} scope={} expose={}",
+                 sub_id, name, user_id, kb_ids, kb_scope_mode, expose_types)
         resp = KbSubCreateRespBuild.build(row, base_url)
         return resp.dump()
 
@@ -225,9 +249,13 @@ class KbSubscriptionService:
             row = await KbSubscriptionService._require(
                 session, login_user, int(sub_id), "修改")
             name = (req.name or "").strip() or row.name
-            kb_ids = _pick_kb_ids(req.kb_ids) or (row.kb_ids or [])
-            if not kb_ids:
-                raise ValueError("请至少选择一个开放的知识库")
+            kb_scope_mode = _check_scope_mode(req.kb_scope_mode or row.kb_scope_mode)
+            kb_ids = _pick_kb_ids(req.kb_ids)
+            # FIXED：没传新范围就沿用旧的，但最终仍必须非空；DISCOVER：允许清空（agent 自选）
+            if kb_scope_mode == KB_SCOPE_FIXED and not kb_ids:
+                kb_ids = _pick_kb_ids(row.kb_ids)
+            if kb_scope_mode == KB_SCOPE_FIXED and not kb_ids:
+                raise ValueError("定死开放范围模式下请至少选择一个知识库")
             expose_types = _pick_expose(req.expose_types) or (row.expose_types or [])
             if not expose_types:
                 raise ValueError("请至少选择一种暴露方式（REST / MCP）")
@@ -255,7 +283,8 @@ class KbSubscriptionService:
 
             await session.execute(update(KbSubscription).where(
                 KbSubscription.id == sub_id).values(
-                name=name, kb_ids=kb_ids, expose_types=expose_types,
+                name=name, kb_ids=kb_ids, kb_scope_mode=kb_scope_mode,
+                expose_types=expose_types,
                 strategy_mode=strategy_mode, strategy=strategy,
                 rate_limit=int(req.rate_limit if req.rate_limit is not None else row.rate_limit),
                 description=req.description if req.description is not None else row.description,
@@ -263,7 +292,8 @@ class KbSubscriptionService:
             await session.commit()
             fresh = await session.get(KbSubscription, sub_id)
             await _sync_redis_config(fresh.sub_token, _row_config(fresh))
-        log.info("知识订阅已修改: id={} kb={} expose={}", sub_id, kb_ids, expose_types)
+        log.info("知识订阅已修改: id={} kb={} scope={} expose={}",
+                 sub_id, kb_ids, kb_scope_mode, expose_types)
         return True
 
     # ==================== 五、启停 ====================
@@ -309,7 +339,8 @@ class KbSubscriptionService:
         关键口径：
         - **owner 实时 ACL**：authorized_kb_ids 不传（留空），靠 load_login_user(owner) 的
           visible_ids 现算——作者把自己库撤了/删了，订阅自然查不到那条，无需维护；
-        - **范围不外溢**：调用方传的 kb_ids 与订阅开放范围取交集，绝不允许超出 kb_ids；
+        - **范围分模式**：FIXED 授权域=订阅配死的 kb_ids；DISCOVER 授权域=owner 实时可见库
+          （不被订阅定死，由 agent 传 kb_ids 自选）；两者都绝不外溢到授权域之外；
         - **策略分模式**：FIXED 完全用订阅策略、忽略调用方覆盖；CUSTOM 调用方可覆盖形态参数。
         """
         token = str(sub_token or "").strip()
@@ -321,22 +352,30 @@ class KbSubscriptionService:
             raise ValueError("订阅不存在或已删除")
         if row.status != "ACTIVE":
             raise ValueError("订阅已停用")
-        kb_scope = _pick_kb_ids(row.kb_ids)
-        if not kb_scope:
-            raise ValueError("订阅未开放任何知识库")
 
-        # 本次限定库：调用方传了取交集，没传用订阅全部；交集为空即直接返回空（不外溢）
-        requested = _pick_kb_ids(req.kb_ids)
-        effective = [i for i in (requested or kb_scope) if i in set(kb_scope)]
-        if not effective:
-            return {"query": req.query, "total": 0, "hits": [], "kbIds": [],
-                    "warnings": ["请求的知识库不在订阅开放范围内"]}
-
-        # owner 实时身份（作者停用/删除会抛错 → 翻译成订阅不可用）
+        # owner 实时身份（作者停用/删除会抛错 → 翻译成订阅不可用）；DISCOVER 算授权域也要用它
         try:
             owner = await load_login_user(row.created_by)
         except ValueError as e:
             raise ValueError(f"订阅创建人身份失效：{e}")
+
+        # 授权域：FIXED=订阅配死的 kb_ids；DISCOVER=owner 实时可见库（不被订阅定死）
+        mode = _norm_scope_mode(row.kb_scope_mode)
+        if mode == KB_SCOPE_DISCOVER:
+            authorized = await KnowledgeBaseService.visible_ids(owner)
+        else:
+            authorized = _pick_kb_ids(row.kb_ids)
+            if not authorized:
+                raise ValueError("订阅未开放任何知识库")
+
+        # 本次限定库：调用方传了取交集（绝不外溢到授权域之外），没传用授权域全部
+        authorized_set = set(authorized)
+        requested = _pick_kb_ids(req.kb_ids)
+        effective = [i for i in (requested or authorized) if i in authorized_set]
+        if not effective:
+            return {"query": req.query, "total": 0, "hits": [], "kbIds": [],
+                    "warnings": ["请求的知识库不在可检索范围内（FIXED 需订阅开放库，"
+                                 "DISCOVER 需创建人可见库）"]}
 
         strat = _norm_strategy(row.strategy)
         fixed = row.strategy_mode == STRATEGY_FIXED
@@ -369,6 +408,44 @@ class KbSubscriptionService:
         await KbSubscriptionService._touch_usage(row.id)
         return {"query": req.query or None, "total": len(hits), "hits": hits,
                 "kbIds": effective, "warnings": list(warnings or [])}
+
+    # ==================== 七-b、调用侧知识库发现（MCP tool / REST discovery 共用） ====================
+    @staticmethod
+    async def discover(sub_token: str) -> list[dict]:
+        """凭 sub_token 列出「本次可检索的知识库」：id + 名称 + 用途边界（description）。
+
+        授权域与 retrieve 完全同口径：FIXED=订阅 kb_ids；DISCOVER=owner 实时可见库。
+        agent 拿到这份列表后，检索时自己传 kb_ids 指定范围，而不是被订阅定死。
+        """
+        token = str(sub_token or "").strip()
+        async with mysql_client.get_session() as session:
+            row = (await session.execute(select(KbSubscription).where(
+                KbSubscription.sub_token == token,
+                KbSubscription.is_deleted == 0))).scalar_one_or_none()
+        if not row:
+            raise ValueError("订阅不存在或已删除")
+        if row.status != "ACTIVE":
+            raise ValueError("订阅已停用")
+        try:
+            owner = await load_login_user(row.created_by)
+        except ValueError as e:
+            raise ValueError(f"订阅创建人身份失效：{e}")
+        mode = _norm_scope_mode(row.kb_scope_mode)
+        if mode == KB_SCOPE_DISCOVER:
+            ids = await KnowledgeBaseService.visible_ids(owner)
+        else:
+            ids = _pick_kb_ids(row.kb_ids)
+        if not ids:
+            return []
+        async with mysql_client.get_session() as session:
+            rows = (await session.execute(select(KnowledgeBase).where(
+                KnowledgeBase.kb_id.in_(set(ids)),
+                KnowledgeBase.is_deleted == 0)
+                .order_by(KnowledgeBase.kb_id))).scalars().all()
+        return [KbSubKbResp(
+            kb_id=r.kb_id, name=r.kb_name, description=r.description,
+            kb_type=r.kb_type, doc_count=int(r.doc_count or 0),
+            graph_enabled=bool(r.graph_enabled)).dump() for r in rows]
 
     @staticmethod
     async def _touch_usage(sub_id: int) -> None:
@@ -412,13 +489,15 @@ class KbSubscriptionService:
         return KbSubResp(
             id=row.id, name=row.name, description=row.description,
             sub_token=row.sub_token, kb_ids=_pick_kb_ids(row.kb_ids),
+            kb_scope_mode=_norm_scope_mode(row.kb_scope_mode),
             expose_types=list(row.expose_types or []), strategy_mode=row.strategy_mode,
             strategy=_norm_strategy(row.strategy), rate_limit=row.rate_limit,
             status=row.status, last_used_time=_fmt_dt(row.last_used_time),
             total_calls=row.total_calls, created_by=row.created_by,
             create_time=_fmt_dt(row.create_time), update_time=_fmt_dt(row.update_time),
             kb_names=[kb_names.get(i) or f"#{i}" for i in _pick_kb_ids(row.kb_ids)],
-            rest_url=urls.get("rest_url"), mcp_urls=urls.get("mcp_urls", {}))
+            rest_url=urls.get("rest_url"), rest_list_url=urls.get("rest_list_url"),
+            mcp_urls=urls.get("mcp_urls", {}))
 
 
 class KbSubCreateRespBuild:
@@ -439,6 +518,7 @@ def build_call_urls(sub_token: str, expose_types: list[str], base_url: str) -> d
     """按 base_url（网关对外地址）拼 REST / MCP 调用入口，前端直接复制。
 
     - REST：POST {base}/api/rag/subscription-retrieve，token 走 header X-Sub-Token；
+      库发现：GET {base}/api/rag/subscription-kb-list（同与 MCP list_knowledge_bases 同款）；
     - MCP ：token 优先走 header X-Sub-Token，回落 URL query ``?token=``（streamable 单次
       请求 query 够用；SSE 的 message POST 地址由服务端生成、query 不随行，故 SSE 更依赖
       header，客户端配置里带上即可）。SSE 与 Streamable 两个端点分别给出（云端托管无法被
@@ -447,9 +527,10 @@ def build_call_urls(sub_token: str, expose_types: list[str], base_url: str) -> d
     """
     base = (base_url or "").rstrip("/")
     types = _pick_expose(expose_types)
-    out: dict[str, Any] = {"rest_url": None, "mcp_urls": {}}
+    out: dict[str, Any] = {"rest_url": None, "rest_list_url": None, "mcp_urls": {}}
     if EXPOSE_REST in types:
         out["rest_url"] = f"{base}/api/rag/subscription-retrieve"
+        out["rest_list_url"] = f"{base}/api/rag/subscription-kb-list"
     if EXPOSE_MCP in types:
         out["mcp_urls"] = {
             # 尾斜杠：Mount("/mcp") 只匹配 /mcp/...，不带斜杠会被网关 307 重定向

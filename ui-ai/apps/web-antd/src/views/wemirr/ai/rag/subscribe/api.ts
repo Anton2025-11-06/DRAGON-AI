@@ -47,6 +47,19 @@ export const STRATEGY_MODE_OPTIONS = [
   { label: '自定义传参（调用方可覆盖）', value: STRATEGY_CUSTOM },
 ];
 
+/**
+ * 知识库范围模式（与 kb_subscription_service.py KB_SCOPE_* 对账）：
+ * - FIXED：定死开放范围，agent 只能在订阅勾选的 kb_ids 内检索（可收窄）；
+ * - DISCOVER：agent 自选范围，不受 kb_ids 定死——先用 MCP list_knowledge_bases 拿有权
+ *   知识库列表（名称+用途边界），检索时自己传 kb_ids 指定范围（仍受 owner 实时 ACL 兼底）。
+ */
+export const KB_SCOPE_FIXED = 'FIXED';
+export const KB_SCOPE_DISCOVER = 'DISCOVER';
+export const KB_SCOPE_OPTIONS = [
+  { label: '定死开放范围（只能搜勾选的库）', value: KB_SCOPE_FIXED },
+  { label: 'Agent 自选范围（列库后自己传 kb_ids）', value: KB_SCOPE_DISCOVER },
+];
+
 /** 检索模式下拉（与 doc/api RETRIEVE_MODES_ALL 同清单） */
 export const RETRIEVE_MODE_OPTIONS = [
   { label: '混合', value: 'HYBRID' },
@@ -78,6 +91,7 @@ export interface KbSubSaveReq {
   name: string;
   description?: string;
   kbIds: number[];
+  kbScopeMode?: string;
   exposeTypes: string[];
   strategyMode: string;
   strategy?: KbSubStrategy;
@@ -97,6 +111,7 @@ export interface KbSubResp {
   description?: null | string;
   subToken: string;
   kbIds: number[];
+  kbScopeMode: string;
   exposeTypes: string[];
   strategyMode: string;
   strategy: KbSubStrategy;
@@ -109,6 +124,7 @@ export interface KbSubResp {
   updateTime?: string;
   kbNames: string[];
   restUrl?: null | string;
+  restListUrl?: null | string;
   mcpUrls: { sse?: string; streamable?: string };
 }
 

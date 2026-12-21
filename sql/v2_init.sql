@@ -414,6 +414,7 @@ CREATE TABLE IF NOT EXISTS `tb_kb_subscription` (
     `name`           VARCHAR(128) NOT NULL COMMENT '订阅名称',
     `sub_token`      VARCHAR(64)  NOT NULL COMMENT '对外调用 token（kb_ 前缀，不过期）',
     `kb_ids`         JSON         COMMENT '开放的知识库 id 列表 [kb_id,...]',
+    `kb_scope_mode`  VARCHAR(16)  NOT NULL DEFAULT 'FIXED' COMMENT 'FIXED=定死开放范围(限 kb_ids) / DISCOVER=agent 自选(owner 可见库)',
     `expose_types`   JSON         COMMENT '暴露方式 [REST,MCP]',
     `strategy_mode`  VARCHAR(16)  NOT NULL DEFAULT 'FIXED' COMMENT 'FIXED=固定策略 CUSTOM=允许调用方传参',
     `strategy`       JSON         COMMENT '检索策略参数快照 {retrievalMode,topK,scoreThreshold,withGraph,...}',
