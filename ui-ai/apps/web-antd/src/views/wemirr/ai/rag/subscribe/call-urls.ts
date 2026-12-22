@@ -190,7 +190,7 @@ export async function callRest(opts: {
   };
 }
 
-// ==================== 调试通道：MCP（Streamable HTTP） ====================
+// ==================== 调试通道：MCP（Streamable HTTP / SSE） ====================
 
 /**
  * 握手用的协议版本：写死 2025-03-26 而不是 SDK 的 LATEST_PROTOCOL_VERSION——
@@ -198,25 +198,6 @@ export async function callRest(opts: {
  * 客户端不跟着升级就会在 initialize 上吃 400。协商结果以服务端回的为准。
  */
 const PROTOCOL_VERSION = '2025-03-26';
-
-export interface McpToolInfo {
-  name: string;
-  title: string;
-  description: string;
-  /** schema.properties 的键名（已按订阅画像裁剪，看不传哪些参数有效） */
-  paramNames: string[];
-  /** schema.required 的键名 */
-  required: string[];
-}
-
-export interface McpHandshake {
-  sessionId: string;
-  protocolVersion: string;
-  serverName: string;
-  serverVersion: string;
-  /** 服务端是否回发了会话 id：没有说明它是无状态模式，后续请求不能带这个头 */
-  hasSession: boolean;
-}
 
 /** 响应可能是 application/json，也可能是 text/event-stream（SDK 默认走后者） */
 function parseRpcPayload(text: string): any {
@@ -300,102 +281,437 @@ async function postRpc(opts: {
   };
 }
 
+export type McpTransport = 'sse' | 'streamable';
+
+export interface McpToolParam {
+  description: string;
+  /** schema 声明的类型（string/integer/number/boolean/array/object），认不出为空串 */
+  type: string;
+  name: string;
+  required: boolean;
+}
+
+export interface McpToolInfo {
+  description: string;
+  name: string;
+  /** inputSchema.properties 的键（已按订阅画像裁剪，看不传哪些参数有效） */
+  params: McpToolParam[];
+  title: string;
+}
+
 /**
- * MCP 握手：initialize + notifications/initialized，回会话 id 与服务端信息。
- * 订阅 token 无效时网关就在这一步回 401/403/429（不会走到 MCP 协议层）。
+ * 一条握手完成的 MCP 会话。两种传输的差别全封在这里，调用方只有 listTools/callTool：
+ * streamable 靠 Mcp-Session-Id 头串会话，sse 靠一条常驻长连接 + 服务端给的 message 地址。
  */
-export async function mcpHandshake(
-  url: string,
-  token: string,
-): Promise<McpHandshake> {
-  const { payload, sessionId } = await postRpc({
-    method: 'initialize',
-    url,
-    token,
-    sessionId: '',
-    params: {
-      protocolVersion: PROTOCOL_VERSION,
-      clientInfo: { name: 'kb-subscription-debug', version: '1.0' },
-      capabilities: {},
-    },
-  });
-  const result = payload?.result || {};
-  // initialized 通知发不出去不算握手失败（部分服务端会忽略），只吞不报
-  if (sessionId) {
-    try {
-      await postRpc({
-        method: 'notifications/initialized',
-        url,
-        token,
-        sessionId,
-        notify: true,
-      });
-    } catch {
-      // 忽略
-    }
-  }
+export interface McpClient {
+  callTool: (name: string, args: Record<string, any>) => Promise<string>;
+  /** SSE 是长连接，用完必须关，否则一直挂在浏览器里 */
+  close: () => void;
+  listTools: () => Promise<McpToolInfo[]>;
+  protocolVersion: string;
+  serverName: string;
+  serverVersion: string;
+  /** streamable 是 Mcp-Session-Id，sse 是 message 地址里的 session_id */
+  sessionLabel: string;
+  transport: McpTransport;
+}
+
+function initParams(): Record<string, any> {
   return {
-    sessionId,
-    hasSession: Boolean(sessionId),
-    protocolVersion: String(result.protocolVersion || ''),
-    serverName: String(result.serverInfo?.name || ''),
-    serverVersion: String(result.serverInfo?.version || ''),
+    capabilities: {},
+    clientInfo: { name: 'kb-subscription-debug', version: '1.0' },
+    protocolVersion: PROTOCOL_VERSION,
   };
 }
 
-/** tools/list：回每个工具的名称/描述/入参名（订阅画像会裁 schema，这里看到的就是真开放的） */
-export async function mcpListTools(
-  url: string,
-  token: string,
-  sessionId: string,
-): Promise<McpToolInfo[]> {
-  const { payload } = await postRpc({
-    method: 'tools/list',
-    url,
-    token,
-    sessionId,
-    params: {},
-  });
-  const tools = Array.isArray(payload?.result?.tools)
-    ? payload.result.tools
+/** schema 里的类型可能是 'string' 也可能是 ['string','null']，统一成一个可展示的类型名 */
+function paramType(raw: any): string {
+  const t = raw?.type;
+  if (typeof t === 'string') return t;
+  if (Array.isArray(t)) return String(t.find((x) => x !== 'null') || '');
+  if (Array.isArray(raw?.enum)) return 'string';
+  return '';
+}
+
+function normalizeTools(envelope: any): McpToolInfo[] {
+  const tools = Array.isArray(envelope?.result?.tools)
+    ? envelope.result.tools
     : [];
   return tools.map((tool: any) => {
     const schema = tool?.inputSchema || {};
+    const required: string[] = Array.isArray(schema.required)
+      ? schema.required.map(String)
+      : [];
     return {
-      name: String(tool?.name || ''),
-      title: String(tool?.title || ''),
       description: String(tool?.description || ''),
-      paramNames: Object.keys(schema.properties || {}),
-      required: Array.isArray(schema.required)
-        ? schema.required.map(String)
-        : [],
+      name: String(tool?.name || ''),
+      params: Object.entries<any>(schema.properties || {}).map(
+        ([key, raw]): McpToolParam => ({
+          description: String(raw?.description || ''),
+          name: key,
+          required: required.includes(key),
+          type: paramType(raw),
+        }),
+      ),
+      title: String(tool?.title || ''),
     };
   });
 }
 
-/** tools/call：回 content[].text 拼起来的原文（kb_search 的输出是给人读的文本） */
-export async function mcpCallTool(opts: {
-  args: Record<string, any>;
-  name: string;
-  sessionId: string;
-  token: string;
-  url: string;
-}): Promise<string> {
-  const { payload } = await postRpc({
-    method: 'tools/call',
-    url: opts.url,
-    token: opts.token,
-    sessionId: opts.sessionId,
-    params: { name: opts.name, arguments: opts.args },
-  });
-  const result = payload?.result || {};
-  const texts = Array.isArray(result.content)
+/** kb_search 的回执是给人读的文本；isError 也照样回 200，所以原文必须留住 */
+function toolText(result: any): string {
+  const texts = Array.isArray(result?.content)
     ? result.content
         .filter((item: any) => item?.type === 'text')
         .map((item: any) => String(item.text ?? ''))
     : [];
   const body = texts.join('\n');
-  if (result.isError)
+  if (result?.isError)
     return `工具执行失败：\n${body || JSON.stringify(result, null, 2)}`;
-  return body || JSON.stringify(result, null, 2);
+  return body || JSON.stringify(result ?? {}, null, 2);
+}
+
+/** Streamable HTTP：一问一答，会话 id 从 initialize 的响应头里拿 */
+async function connectStreamable(
+  token: string,
+  url: string,
+): Promise<McpClient> {
+  const { payload, sessionId } = await postRpc({
+    method: 'initialize',
+    params: initParams(),
+    sessionId: '',
+    token,
+    url,
+  });
+  const info = payload?.result || {};
+  // initialized 通知发不出去不算握手失败（部分服务端会忽略），只吞不报
+  if (sessionId) {
+    try {
+      await postRpc({
+        method: 'notifications/initialized',
+        notify: true,
+        sessionId,
+        token,
+        url,
+      });
+    } catch {
+      // 忽略
+    }
+  }
+  const send = async (
+    method: string,
+    params?: Record<string, any>,
+  ): Promise<any> => {
+    const res = await postRpc({ method, params, sessionId, token, url });
+    return res.payload;
+  };
+  return {
+    async callTool(name, args) {
+      const envelope = await send('tools/call', { arguments: args, name });
+      return toolText(envelope?.result);
+    },
+    close() {
+      // 没有常驻连接要收
+    },
+    async listTools() {
+      return normalizeTools(await send('tools/list', {}));
+    },
+    protocolVersion: String(info.protocolVersion || ''),
+    serverName: String(info.serverInfo?.name || ''),
+    serverVersion: String(info.serverInfo?.version || ''),
+    sessionLabel: sessionId,
+    transport: 'streamable',
+  };
+}
+
+// ---------- SSE：GET 建长连接，服务端先推 endpoint 事件；POST 只回 202，结果从流里回来 ----------
+
+interface SseFrame {
+  data: string;
+  event: string;
+}
+
+interface SseChannel {
+  close: () => void;
+  notify: (method: string) => Promise<void>;
+  request: (method: string, params?: Record<string, any>) => Promise<any>;
+  sessionId: string;
+}
+
+function parseFrame(chunk: string): SseFrame {
+  let event = 'message';
+  const data: string[] = [];
+  for (const line of chunk.split(/\r?\n/)) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) data.push(line.slice(5).trim());
+  }
+  return { data: data.join('\n'), event };
+}
+
+/** 按空行切帧；末尾凑不满一帧的留在 rest 里等下一个分片 */
+function drainFrames(buffer: string): { frames: string[]; rest: string } {
+  const parts = buffer.split(/\r?\n\r?\n/);
+  const rest = parts.pop() ?? '';
+  return { frames: parts.filter(Boolean), rest };
+}
+
+/**
+ * 服务端回的 message 地址是相对它自己挂载点的（/messages/?session_id=xxx），
+ * 浏览器看到的却是 /api/rag/mcp-sse/sse——按 origin 直接解析会把 /api/rag/mcp-sse
+ * 前缀弄丢（网关靠这段路径路由），所以拿 SSE 地址的目录补成绝对地址。
+ */
+function resolveMessageUrl(endpoint: string, sseUrl: string): string {
+  if (/^https?:\/\//i.test(endpoint)) return endpoint;
+  let sse: URL;
+  try {
+    sse = new URL(sseUrl, pageOrigin() || undefined);
+  } catch {
+    return '';
+  }
+  if (!endpoint.startsWith('/')) return new URL(endpoint, sse).toString();
+  return `${sse.origin}${sse.pathname.replace(/\/[^/]*$/, '')}${endpoint}`;
+}
+
+function withTimeout<T>(label: string, ms: number, op: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${label}（超过 ${Math.round(ms / 1000)}s）`)),
+      ms,
+    );
+    op.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+async function openSseChannel(
+  timeoutMs: number,
+  token: string,
+  url: string,
+): Promise<SseChannel> {
+  const ctrl = new AbortController();
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      headers: { Accept: 'text/event-stream', 'X-Sub-Token': token },
+      method: 'GET',
+      signal: ctrl.signal,
+    });
+  } catch (error: any) {
+    throw new Error(`连不上 MCP（SSE）：${error?.message || error}`);
+  }
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    ctrl.abort();
+    throw new Error(
+      `SSE 握手被拒：HTTP ${resp.status}${text ? ` — ${text.slice(0, 200)}` : ''}`,
+    );
+  }
+  const stream = resp.body;
+  if (!stream) {
+    ctrl.abort();
+    throw new Error('浏览器没有拿到 SSE 流（响应体为空）');
+  }
+  const reader = stream.getReader();
+
+  const pending = new Map<
+    number,
+    { reject: (error: any) => void; resolve: (value: any) => void }
+  >();
+  let endpoint = '';
+  let sessionId = '';
+  let settled = false;
+  let abortEndpoint: (error: any) => void = () => {};
+  let readyEndpoint: () => void = () => {};
+  const endpointReady = new Promise<void>((res, rej) => {
+    readyEndpoint = res;
+    abortEndpoint = rej;
+  });
+  let seq = 0;
+
+  const failAll = (message: string) => {
+    for (const hit of pending.values()) hit.reject(new Error(message));
+    pending.clear();
+  };
+
+  const onFrame = (frame: SseFrame) => {
+    if (frame.event === 'endpoint') {
+      endpoint = resolveMessageUrl(frame.data, url);
+      const hit = /[?&]session_id=([^&]+)/.exec(frame.data);
+      sessionId = hit?.[1] ? decodeURIComponent(hit[1]) : '';
+      if (!endpoint) abortEndpoint(new Error('endpoint 事件里的地址无法解析'));
+      else if (!settled) {
+        settled = true;
+        readyEndpoint();
+      }
+      return;
+    }
+    if (!frame.data || frame.event === 'ping') return;
+    let payload: any;
+    try {
+      payload = JSON.parse(frame.data);
+    } catch {
+      return;
+    }
+    const id = Number(payload?.id);
+    // 没有 id 的是通知/心跳；对不上号的说明早已超时或从 POST 响应里拿过了
+    if (!Number.isFinite(id)) return;
+    const hit = pending.get(id);
+    if (!hit) return;
+    pending.delete(id);
+    if (payload.error) hit.reject(new Error(JSON.stringify(payload.error)));
+    else hit.resolve(payload);
+  };
+
+  // 读流是后台任务：流一断，所有在途请求立刻判失败，不让 UI 干等
+  void (async () => {
+    const decoder = new TextDecoder();
+    let buffer = '';
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) buffer += decoder.decode(value, { stream: true });
+        const drained = drainFrames(buffer);
+        buffer = drained.rest;
+        for (const chunk of drained.frames) onFrame(parseFrame(chunk));
+      }
+      failAll('SSE 连接已断开');
+    } catch (error: any) {
+      if (!settled) abortEndpoint(error);
+      failAll(`SSE 连接中断：${error?.message || error}`);
+    } finally {
+      ctrl.abort();
+    }
+  })();
+
+  try {
+    await withTimeout('等不到 SSE 的 endpoint 事件', timeoutMs, endpointReady);
+  } catch (error: any) {
+    ctrl.abort();
+    throw new Error(`SSE 握手失败：${error?.message || error}`);
+  }
+
+  const post = async (body: Record<string, any>): Promise<Response> => {
+    try {
+      return await fetch(endpoint, {
+        body: JSON.stringify(body),
+        headers: {
+          Accept: 'application/json, text/event-stream',
+          'Content-Type': 'application/json',
+          'MCP-Protocol-Version': PROTOCOL_VERSION,
+          'X-Sub-Token': token,
+        },
+        method: 'POST',
+        signal: ctrl.signal,
+      });
+    } catch (error: any) {
+      throw new Error(`发不出 ${body.method}：${error?.message || error}`);
+    }
+  };
+
+  const request = async (method: string, params?: Record<string, any>) => {
+    seq += 1;
+    const id = seq;
+    const body: Record<string, any> = { id, jsonrpc: '2.0', method };
+    if (params) body.params = params;
+    // 先挂号再发请求：服务端可能在 POST 响应回来之前就把结果推下来了
+    const waiter = new Promise<any>((res, rej) =>
+      pending.set(id, { reject: rej, resolve: res }),
+    );
+    try {
+      const resp2 = await post(body);
+      const text = await resp2.text().catch(() => '');
+      const inline = parseRpcPayload(text);
+      if (!resp2.ok) throw new Error(describeError(inline, resp2.status, text));
+      if (inline?.result !== undefined || inline?.error !== undefined) {
+        pending.delete(id);
+        if (inline.error) throw new Error(JSON.stringify(inline.error));
+        return inline;
+      }
+      return await withTimeout(`${method} 等不到响应`, timeoutMs, waiter);
+    } catch (error) {
+      pending.delete(id);
+      throw error;
+    }
+  };
+
+  const notify = async (method: string) => {
+    try {
+      const res = await post({ jsonrpc: '2.0', method });
+      await res.text().catch(() => '');
+    } catch {
+      // 通知丢了不影响后续调用（服务端本来就可能忽略），只吞
+    }
+  };
+
+  return {
+    close: () => {
+      if (!settled) abortEndpoint(new Error('连接已关闭'));
+      failAll('连接已关闭');
+      ctrl.abort();
+    },
+    notify,
+    request,
+    sessionId,
+  };
+}
+
+async function connectSse(
+  timeoutMs: number,
+  token: string,
+  url: string,
+): Promise<McpClient> {
+  const channel = await openSseChannel(timeoutMs, token, url);
+  try {
+    const init = await channel.request('initialize', initParams());
+    const info = init?.result || {};
+    await channel.notify('notifications/initialized');
+    return {
+      async callTool(name, args) {
+        const envelope = await channel.request('tools/call', {
+          arguments: args,
+          name,
+        });
+        return toolText(envelope?.result);
+      },
+      close: () => channel.close(),
+      async listTools() {
+        return normalizeTools(await channel.request('tools/list', {}));
+      },
+      protocolVersion: String(info.protocolVersion || ''),
+      serverName: String(info.serverInfo?.name || ''),
+      serverVersion: String(info.serverInfo?.version || ''),
+      sessionLabel: channel.sessionId,
+      transport: 'sse',
+    };
+  } catch (error) {
+    channel.close();
+    throw error;
+  }
+}
+
+/**
+ * 建一条 MCP 会话：两种传输都跑完 initialize → notifications/initialized，
+ * 之后的取工具与调用复用同一条会话。token 无效时网关就在这一步回 401/403/429
+ * （到不了 MCP 协议层），协议层不通则是 406/400。
+ */
+export async function mcpConnect(opts: {
+  timeoutMs?: number;
+  token: string;
+  transport: McpTransport;
+  url: string;
+}): Promise<McpClient> {
+  if (!opts.url) throw new Error('这条订阅没有开放对应的 MCP 端点');
+  const timeoutMs = opts.timeoutMs ?? 20_000;
+  return opts.transport === 'sse'
+    ? connectSse(timeoutMs, opts.token, opts.url)
+    : connectStreamable(opts.token, opts.url);
 }

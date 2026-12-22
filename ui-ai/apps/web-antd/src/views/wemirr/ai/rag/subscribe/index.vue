@@ -10,7 +10,8 @@
  *   MCP 服务；后两个页签上半屏是可直接复制的调用地址（host:port 取后端识别的对外
  *   地址，认不出就用浏览器地址栏那一份——容器里的 172.18.0.x:9002 不能用），
  *   curl 与客户端配置默认收起，下半屏就是在线调试：REST 页签调两个接口，MCP 页签
- *   一个按钮跑完握手→取工具→kb_search（见 RestDebug.vue / McpDebug.vue）。
+ *   先选传输（SSE / Streamable HTTP）再连接取工具、逐个工具测试
+ *   （见 RestDebug.vue / McpDebug.vue）。
  *
  * 真正对外暴露的调用线（POST /api/rag/subscription-retrieve 与 MCP /api/rag/mcp*）都
  * 统一经网关鉴权限流后转发到 service_rag，本页面只负责配置，不代替第三方发起调用。
@@ -1056,7 +1057,6 @@ onMounted(() => {
             mcpConfig
           }}</pre>
 
-          <div class="field-title">在线调试</div>
           <McpDebug :detail="detail" :base-url="effectiveBase.base" />
         </TabPane>
       </Tabs>
