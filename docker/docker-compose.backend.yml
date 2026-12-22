@@ -94,6 +94,9 @@ services:
     environment:
       <<: *backend-env
       SERVICE_NAME: service_rag
+      # 知识订阅对外调用地址（REST/MCP）的写死入口，形如 http://8.146.233.56:12345；
+      # 留空则从请求头推（nginx 需带 X-Forwarded-Host），推不出对外地址时前端用页面 origin 兜
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
     depends_on:
       - gateway
 

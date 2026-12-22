@@ -55,6 +55,8 @@ _STRATEGY_KEYS = (
     "rerank_model_id", "with_graph", "graph_depth", "graph_scale",
     "graph_source_chunks", "chat_model_id",
 )
+# 三颗能力开关（完整同构：订阅里的值=开不开放给调用方，调用方传 true=本次要不要用）
+_GATE_KEYS = ("rerank", "with_graph", "graph_source_chunks")
 
 
 # ==================== Redis 同步（网关鉴权/限流的读取源） ====================
@@ -348,6 +350,10 @@ class KbSubscriptionService:
         - **范围分模式**：FIXED 授权域=订阅配死的 kb_ids；DISCOVER 授权域=owner 实时可见库
           （不被订阅定死，由 agent 传 kb_ids 自选）；两者都绝不外溢到授权域之外；
         - **策略分模式**：FIXED 完全用订阅策略、忽略调用方覆盖；CUSTOM 调用方可覆盖形态参数。
+
+        回执除命中行之外还带 effectiveMode（本轮到底按哪档模式、真正生效的参数与开关）以
+        及被忽略入参的 warnings。REST 的入参表是固定一套（不像 MCP 会按订阅画像裁 schema），
+        调用光看 body 无从知道这条订阅锁没锁策略，静默丢弃只会让它以为自己的传参生效了。
         """
         token = str(sub_token or "").strip()
         async with mysql_client.get_session() as session:
@@ -378,16 +384,18 @@ class KbSubscriptionService:
         authorized_set = set(authorized)
         requested = _pick_kb_ids(req.kb_ids)
         effective = [i for i in (requested or authorized) if i in authorized_set]
-        if not effective:
-            return {"query": req.query, "total": 0, "hits": [], "kbIds": [],
-                    "warnings": ["请求的知识库不在可检索范围内（FIXED 需订阅开放库，"
-                                 "DISCOVER 需创建人可见库）"]}
+        dropped_kb = [i for i in requested if i not in authorized_set]
 
         strat = _norm_strategy(row.strategy)
         fixed = row.strategy_mode == STRATEGY_FIXED
+        # 调用方传了、但本轮压根不生效的入参（固定策略下的覆盖、订阅没开的能力开关…）
+        ignored: list[str] = []
 
         def resolve(key: str, caller: Any) -> Any:
+            """形态类入参：固定策略一律按订阅（传了也不认）；自定义传参「没传才回落订阅」。"""
             if fixed:
+                if caller is not None:
+                    ignored.append(key)
                 return strat.get(key)
             return caller if caller is not None else strat.get(key)
 
@@ -401,37 +409,95 @@ class KbSubscriptionService:
             传不传 = 本次要不要用。配套模型 id 始终取订阅里的（_check_strategy_caps 已保证
             开关开了就有模型）。
             """
-            if fixed or not strat.get(key):
+            if fixed:
+                if caller is not None and bool(caller) != bool(strat.get(key)):
+                    ignored.append(key)
                 return bool(strat.get(key))
+            if not strat.get(key):
+                # 订阅没开 = 调用方无权打开；但传 false / 不传本来就等价于关，不算被忽略
+                if caller:
+                    ignored.append(key)
+                return False
             return bool(caller)
 
         rerank = resolve_gate("rerank", req.rerank)
         with_graph = resolve_gate("with_graph", req.with_graph)
         # 反查原文与两颗主开关完整同口径：订阅里开了才开放，开了也只是“能让 agent 选”，
-        # 自定义传参下不传依旧不反查（没开图谱时这项本来就走不到，不影响）
+        # 自定义传参下不传依旧不反查
         graph_source_chunks = resolve_gate("graph_source_chunks", req.graph_source_chunks)
-        if with_graph and not int(resolve("chat_model_id", None) or 0):
+        if graph_source_chunks and not with_graph:
+            # 本次压根不走图谱，反查原文没有落点（订阅开了开关也算），别让它挂着当生效值
+            graph_source_chunks = False
+            ignored.append("graph_source_chunks")
+
+        top_k = int(resolve("top_k", req.top_k) or 0)
+        score_threshold = resolve("score_threshold", req.score_threshold)
+        retrieval_mode = resolve("retrieval_mode", req.retrieval_mode)
+        vector_weight = resolve("vector_weight", req.vector_weight)
+        graph_depth = resolve("graph_depth", req.graph_depth)
+        graph_scale = resolve("graph_scale", req.graph_scale)
+        # 配套模型 id 恒取订阅值（不在调用入参里，开关开了就一定有模型）
+        rerank_model_id = int(strat.get("rerank_model_id") or 0)
+        chat_model_id = int(strat.get("chat_model_id") or 0)
+        meta_filters = None if fixed else (req.metadata_filters or None)
+        if fixed and req.metadata_filters:
+            ignored.append("metadata_filters")
+
+        eff_mode = {
+            "strategyMode": STRATEGY_FIXED if fixed else STRATEGY_CUSTOM,
+            "kbScopeMode": mode,
+            # 本轮实际生效的三颗能力开关；openGates 是订阅开出去的那几颗（只有它们允许被覆盖）
+            "gates": {"rerank": rerank, "withGraph": with_graph,
+                      "graphSourceChunks": graph_source_chunks},
+            "openGates": [k for k in _GATE_KEYS if strat.get(k)],
+            "applied": {"topK": top_k, "retrievalMode": retrieval_mode,
+                        "scoreThreshold": score_threshold, "vectorWeight": vector_weight,
+                        "graphDepth": graph_depth, "graphScale": graph_scale,
+                        "rerankModelId": rerank_model_id, "chatModelId": chat_model_id,
+                        "metadataFilters": bool(meta_filters)},
+        }
+
+        # 先把“你传的东西我哪些没吃”写清楚，再拼检索链路自己产生的 warnings
+        notes: list[str] = []
+        if dropped_kb:
+            notes.append(f"这些知识库不在可检索范围内，已剔除：{dropped_kb}")
+        keys = list(dict.fromkeys(ignored))
+        if keys:
+            if fixed:
+                notes.append(f"检索策略=固定(FIXED)，这些入参不生效（一律按订阅预设执行）："
+                             f"{'、'.join(keys)}")
+            else:
+                notes.append(f"这些入参本轮没有落点，已忽略：{'、'.join(keys)}"
+                             f"（能力开关要订阅里开了才开放给调用方；没走图谱时 "
+                             f"graph_source_chunks 也无意义）")
+        if not effective:
+            return {"query": req.query, "total": 0, "hits": [], "kbIds": [],
+                    "warnings": notes + ["请求的知识库不在可检索范围内（FIXED 需订阅开放库，"
+                                        "DISCOVER 需创建人可见库）"],
+                    "effectiveMode": eff_mode}
+        if with_graph and not chat_model_id:
             raise ValueError("订阅开启了图谱增强但未配置对话模型，请在订阅策略里选择对话模型")
 
         hits, warnings = await RagRetrievalService.search_detail(
             owner, kb_ids=effective, query=req.query or "", image_url=req.image_url or "",
-            top_k=int(resolve("top_k", req.top_k) or 0),
-            score_threshold=resolve("score_threshold", req.score_threshold),
-            retrieval_mode=resolve("retrieval_mode", req.retrieval_mode),
-            vector_weight=resolve("vector_weight", req.vector_weight),
+            top_k=top_k,
+            score_threshold=score_threshold,
+            retrieval_mode=retrieval_mode,
+            vector_weight=vector_weight,
             rerank=rerank,
-            rerank_model_id=int(resolve("rerank_model_id", None) or 0),
+            rerank_model_id=rerank_model_id,
             with_graph=with_graph,
-            chat_model_id=int(resolve("chat_model_id", None) or 0),
-            graph_depth=resolve("graph_depth", req.graph_depth),
-            graph_scale=resolve("graph_scale", req.graph_scale),
+            chat_model_id=chat_model_id,
+            graph_depth=graph_depth,
+            graph_scale=graph_scale,
             graph_source_chunks=graph_source_chunks,
-            metadata_filters=None if fixed else (req.metadata_filters or None),
+            metadata_filters=meta_filters,
             authorized_kb_ids=None)
 
         await KbSubscriptionService._touch_usage(row.id)
         return {"query": req.query or None, "total": len(hits), "hits": hits,
-                "kbIds": effective, "warnings": list(warnings or [])}
+                "kbIds": effective, "warnings": notes + list(warnings or []),
+                "effectiveMode": eff_mode}
 
     # ==================== 六-b、调用侧知识库发现（MCP tool / REST discovery 共用） ====================
     @staticmethod

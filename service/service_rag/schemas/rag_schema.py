@@ -704,10 +704,10 @@ class KbSubSaveReq(CamelModel):
     - expose_types：暴露方式子集，取值 REST / MCP（至少选一个）；
     - strategy_mode：FIXED=固定策略（策略全在订阅里）；CUSTOM=自定义传参（允许调用方覆盖）；
     - strategy：FIXED 时这份就是调用侧生效的参数；CUSTOM 时这些值只是「调用方没传时的默认」。
-      其中 rerank / with_graph 两颗能力开关额外决定「这项能力开不开放给调用方」：只有一直开着
-      才会对外暴露同名入参；但自定义传参下**默认不启用**，要 agent 显式传 true 才走那一路
-      （没开的调用侧无权限现场打开）。graph_source_chunks 同理，靠 with_graph 开放，
-      自定义传参下也是默认不反查、必须 agent 传 true 才反查。
+      其中 rerank / with_graph / graph_source_chunks 三颗能力开关完全同构，额外决定「这项能力
+      开不开放给调用方」：只有一直开着才会对外暴露同名入参；但自定义传参下**默认不启用**，
+      要 agent 显式传 true 才走那一路（没开的调用侧无权限现场打开，graph_source_chunks 也不例外，
+      不再跟 with_graph 绑在一起）。
     """
 
     name: str = Field(..., min_length=1, max_length=128, description="订阅名称")
@@ -733,30 +733,49 @@ class KbSubRetrieveReq(CamelModel):
 
     - query / image_url：本次检索内容（至少给一个）；
     - strategy_mode=CUSTOM 时这些参数才允许覆盖订阅默认；FIXED 时忽略调用方传参。
+      REST 的入参表不像 MCP 会按订阅画像裁 schema，始终是固定一套，所以调用方光看 body
+      无从知道这条订阅锁没锁策略：回执里除 hits 外还带 effectiveMode（本轮生效的模式、
+      三颗能力开关与真正用到的参数值），被忽略的入参逐条写进 warnings，不静默丢弃。
     sub_token 不走本模型：REST 从 header(X-Sub-Token) 取，MCP 从路径/查询内嵌 token 取。
     """
 
-    query: Optional[str] = Field(None, max_length=2000, description="文本查询")
-    image_url: Optional[str] = Field(None, description="图搜图的查询图片地址")
-    top_k: Optional[int] = Field(None, ge=1, le=100, description="召回条数（CUSTOM 才可覆盖）")
-    score_threshold: Optional[float] = Field(None, ge=0, le=1, description="相似度阈值")
-    retrieval_mode: Optional[str] = Field(None, description="VECTOR/KEYWORD/HYBRID")
-    vector_weight: Optional[float] = Field(None, ge=0, le=1, description="向量路权重（HYBRID 下生效）")
+    query: Optional[str] = Field(None, max_length=2000,
+                                 description="文本查询（与 imageUrl 至少给一个）")
+    image_url: Optional[str] = Field(None, description="图搜图的查询图片地址（与 query 至少给一个）")
+    top_k: Optional[int] = Field(
+        None, ge=1, le=100,
+        description="召回条数；仅「自定义传参」策略可用，「固定」策略下传了不生效")
+    score_threshold: Optional[float] = Field(
+        None, ge=0, le=1,
+        description="相似度阈值 0-1；仅「自定义传参」策略可用，「固定」策略下传了不生效")
+    retrieval_mode: Optional[str] = Field(
+        None, description="检索模式 VECTOR/KEYWORD/HYBRID；仅「自定义传参」策略可用，"
+                           "「固定」策略下传了不生效")
+    vector_weight: Optional[float] = Field(
+        None, ge=0, le=1,
+        description="向量路权重 0-1（仅 HYBRID 下生效）；仅「自定义传参」策略可用，"
+                    "「固定」策略下传了不生效")
     rerank: Optional[bool] = Field(
-        None, description="本次要不要重排：仅订阅配了重排且策略为 CUSTOM 时可传；"
-                           "订阅没开重排时传了也无用（不启用）；CUSTOM 下不传=不重排")
+        None, description="本次要不要重排：必须显式传 true 才重排，不传/false 都不重排；"
+                           "仅订阅配了重排模型且策略为「自定义传参」时可用，「固定」策略下传了不生效")
     kb_ids: Optional[list[int]] = Field(
         None, description="本次限定的库：FIXED 必须在订阅开放范围内；"
-                          "DISCOVER 在 owner 可见库内自选（不传则搜全部授权域）")
+                          "DISCOVER 在 owner 可见库内自选（不传则搜全部授权域；越界部分会被剔除并进 warnings）")
     with_graph: Optional[bool] = Field(
-        None, description="本次要不要走图谱增强：仅订阅开了图谱且策略为 CUSTOM 时可传；"
-                           "CUSTOM 下不传=不走图谱（必须显式传 true 才启用）")
-    graph_depth: Optional[int] = Field(None, ge=1, le=4, description="图谱邻域深度")
-    graph_scale: Optional[int] = Field(None, ge=1, le=100, description="图谱每路召回规模")
+        None, description="本次要不要走图谱增强：必须显式传 true 才走，不传/false 都不走；"
+                           "仅订阅开了图谱增强且策略为「自定义传参」时可用，「固定」策略下传了不生效")
+    graph_depth: Optional[int] = Field(
+        None, ge=1, le=4, description="图谱邻域深度 1-4；仅订阅开了图谱增强且策略为「自定义传参」"
+                                      "时可用，「固定」策略下传了不生效")
+    graph_scale: Optional[int] = Field(
+        None, ge=1, le=100, description="图谱每路召回规模 1-100；仅订阅开了图谱增强且策略为"
+                                        "「自定义传参」时可用，「固定」策略下传了不生效")
     graph_source_chunks: Optional[bool] = Field(
-        None, description="图谱召回是否反查原文片段：订阅开了图谱且策略为 CUSTOM 时可传；"
-                           "CUSTOM 下不传=false（必须显式传 true 才反查）")
-    metadata_filters: Optional[list[dict]] = Field(None, description="元数据过滤（CUSTOM 专用）")
+        None, description="图谱命中是否回捞原文切片：必须显式传 true 才回捞，不传/false 都不回捞；"
+                           "仅订阅同时开了图谱增强与反查原文且策略为「自定义传参」时可用，"
+                           "「固定」策略下传了不生效（本次没走图谱时也无意义）")
+    metadata_filters: Optional[list[dict]] = Field(
+        None, description="元数据过滤；仅「自定义传参」策略可用，「固定」策略下传了不生效")
 
 
 class KbSubResp(CamelModel):

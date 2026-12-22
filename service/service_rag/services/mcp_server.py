@@ -13,8 +13,13 @@ kb_search 的入参不是固定一套，而是每次 tools/list 按当前 token 
   graph_scale，再开了反查原文 → 给 graph_source_chunks。三颗完全同构：订阅里的值只表示
   “开放给 agent”，自定义传参下**默认不启用**，agent 必须显式传 true 才走那一路，
   不传与传 false 等价于关掉。
+回执（REST 与 MCP 同一份）带 effectiveMode：本轮实际生效的模式/开关/参数值，调用方据此
+确认自己的传参有没有被吃；被丢弃的入参同时进 warnings，不静默失效。
 越界值在工具里统一夹到硬边界兜底；服务端 retrieve 还会按 strategy_mode 再判一次，所以
 就算调用方硬传被隐藏的参数也不会生效（裁剪只是不让它出现在 schema 里误导 agent）。
+每个入参的 description 都自带「仅『自定义传参』策略可用」这类准入条件，不靠“同上”省字；
+当前订阅生效的是固定还是自定义、两种模式分别意味着什么，拼在 query 的 description 末尾
+（query 是唯一每档画像都保留的入参，挂这儿不会被裁掉）。
 
 对外经网关转发（``/api/rag/mcp*`` 剥服务名后落到本模块挂载的两颗子应用）：
 - Streamable HTTP：``/api/rag/mcp/?token=``    →  下游 mount ``/mcp``（子路 ``/``，故带尾斜杠）
@@ -109,41 +114,50 @@ def get_server():
         return "\n".join(lines)
 
     @server.tool()
-    async def kb_search(query: Annotated[str, Field(description="检索问题/关键词")],
+    async def kb_search(query: Annotated[str, Field(description="检索问题/关键词（必填）")],
                         kb_ids: Annotated[Optional[list[int]], Field(description=(
-                            "本次限定的知识库 id 列表（先用 list_knowledge_bases 获取）；"
-                            "仅订阅的知识库范围为「Agent 自选」时可用"))] = None,
+                            "本次限定的知识库 id 列表（先用 list_knowledge_bases 获取）"))] = None,
                         top_k: Annotated[Optional[int], Field(description=(
-                            "召回条数，允许 1-100，越界会被夹到边界；仅「自定义传参」策略可用"))] = None,
+                            "召回条数，允许 1-100，越界会被夹到边界；"
+                            "仅「自定义传参」策略可用，「固定」策略下传了不生效"))] = None,
                         score_threshold: Annotated[Optional[float], Field(description=(
-                            "相似度阈值，允许 0-1；同上"))] = None,
+                            "相似度阈值，允许 0-1，越界会被夹到边界；"
+                            "仅「自定义传参」策略可用，「固定」策略下传了不生效"))] = None,
                         retrieval_mode: Annotated[Optional[str], Field(description=(
-                            "检索模式：VECTOR/KEYWORD/HYBRID；同上"))] = None,
+                            "检索模式，允许 VECTOR/KEYWORD/HYBRID（非法值会被忽略）；"
+                            "仅「自定义传参」策略可用，「固定」策略下传了不生效"))] = None,
                         vector_weight: Annotated[Optional[float], Field(description=(
-                            "向量路权重 0-1（HYBRID 下生效）；同上"))] = None,
+                            "向量路权重，允许 0-1（仅 retrieval_mode=HYBRID 时生效）；"
+                            "仅「自定义传参」策略可用，「固定」策略下传了不生效"))] = None,
                         rerank: Annotated[Optional[bool], Field(description=(
-                            "本次要不要重排：必须显式传 true 才重排，不传/false 都不重排。"
-                            "仅订阅配了重排模型且检索策略为「自定义传参」时可用"))] = None,
+                            "本次要不要重排：必须显式传 true 才重排，不传/false 都不重排；"
+                            "仅订阅配了重排模型且检索策略为「自定义传参」时可用，"
+                            "「固定」策略下传了不生效"))] = None,
                         with_graph: Annotated[Optional[bool], Field(description=(
                             "本次要不要走图谱增强：必须显式传 true 才走，不传/false 都不走"
-                            "（走图谱会多一层抽词与问答耗时）。仅订阅开了图谱增强且策略为"
-                            "「自定义传参」时可用"))] = None,
+                            "（走图谱会多一层抽词与问答耗时）；仅订阅开了图谱增强且检索策略为"
+                            "「自定义传参」时可用，「固定」策略下传了不生效"))] = None,
                         graph_depth: Annotated[Optional[int], Field(description=(
-                            "图谱邻域深度，允许 1-4，越界会被夹到边界；仅订阅开启图谱增强时可用"))] = None,
+                            "图谱邻域深度，允许 1-4，越界会被夹到边界；仅订阅开了图谱增强且"
+                            "检索策略为「自定义传参」时可用，「固定」策略下传了不生效"))] = None,
                         graph_scale: Annotated[Optional[int], Field(description=(
-                            "图谱每路召回规模，允许 1-100；同上"))] = None,
+                            "图谱每路召回规模，允许 1-100，越界会被夹到边界；仅订阅开了图谱增强"
+                            "且检索策略为「自定义传参」时可用，「固定」策略下传了不生效"))] = None,
                         graph_source_chunks: Annotated[Optional[bool], Field(description=(
                             "图谱命中是否回捞原文切片：必须显式传 true 才回捞，不传/false 都不回捞；"
-                            "仅订阅同时开了图谱增强与反查原文时可用"))] = None) -> str:
+                            "仅订阅同时开了图谱增强与反查原文且检索策略为「自定义传参」时可用，"
+                            "「固定」策略下传了不生效"))] = None) -> str:
         """在知识库范围内做向量+关键词检索，返回命中片段。
 
-        除 query 外的入参能不能传，由订阅的两个开关各管一段：kb_ids 只看知识库范围（仅
-        「Agent 自选」接受），retrieval_mode/top_k/score_threshold/vector_weight 只看检索策略
-        （仅「自定义传参」接受）。重排、图谱增强、反查原文是三颗同构的能力开关：订阅里开了，
-        自定义传参时才会把同名入参（rerank / with_graph / graph_source_chunks，外加
-        graph_depth/graph_scale）开放出来；但这三颗在自定义传参下默认不启用，要本次走那一路
-        必须显式传 true（不传等于关掉）。
+        除 query 外的每个入参都写明了自己那一段的准入条件，由订阅的两个开关各管一段：
+        kb_ids 只看知识库范围（仅「Agent 自选」接受），retrieval_mode/top_k/score_threshold/
+        vector_weight 只看检索策略（仅「自定义传参」接受）。重排、图谱增强、反查原文是三颗
+        同构的能力开关：订阅里开了且策略为自定义传参，才会把同名入参（rerank / with_graph /
+        graph_source_chunks，外加 graph_depth/graph_scale）开放出来；但这三颗在自定义传参下
+        默认不启用，要本次走那一路必须显式传 true（不传等于关掉）。
         固定策略 + 指定知识库的订阅只需传 query，越界值会被夹到边界。
+        当前订阅到底生效的是哪种模式写在 query 的描述末尾（agent 光看参数名判断不出来）；
+        回执第二行会回报本轮实际生效的模式与三颗开关，被服务端忽略的传参写在提示里。
         """
         from service.service_rag.schemas.rag_schema import KbSubRetrieveReq
         from service.service_rag.services.kb_subscription_service import KbSubscriptionService
@@ -179,7 +193,15 @@ def get_server():
             graph_source_chunks=graph_source_chunks)
         data = await KbSubscriptionService.retrieve(token, req)
         hits = data.get("hits") or []
-        lines = [f"命中 {len(hits)} 条；知识库范围 {data.get('kbIds')}"]
+        eff = data.get("effectiveMode") or {}
+        gates = eff.get("gates") or {}
+        lines = [
+            f"命中 {len(hits)} 条；知识库范围 {data.get('kbIds')}",
+            "生效模式：检索策略={} 知识库范围={} rerank={} with_graph={} "
+            "graph_source_chunks={}；订阅开放的能力开关：{}".format(
+                eff.get("strategyMode"), eff.get("kbScopeMode"),
+                gates.get("rerank"), gates.get("withGraph"),
+                gates.get("graphSourceChunks"), eff.get("openGates") or "无")]
         for w in (data.get("warnings") or []) + notes:
             lines.append(f"提示：{w}")
         for h in hits:
@@ -195,11 +217,13 @@ def get_server():
     base_list_tools = server.list_tools
 
     async def _list_tools():
-        allowed, note = _allowed_params(await _profile_for(_SUB_TOKEN.get()))
+        profile = await _profile_for(_SUB_TOKEN.get())
+        allowed, note = _allowed_params(profile)
+        mode_text = _mode_hint(profile)
         out = []
         for t in await base_list_tools():
             if getattr(t, "name", "") == "kb_search":
-                out.append(_shape_kb_search(t, allowed, note))
+                out.append(_shape_kb_search(t, allowed, note, mode_text))
             elif note:  # list_knowledge_bases 也带上同一段画像说明，避开“能传 kb_ids”的误判
                 out.append(t.model_copy(update={"description": (
                     f"{(t.description or '').strip()}\n{note}")}))
@@ -278,6 +302,33 @@ async def _profile_for(token: str) -> Any:
     return profile
 
 
+_MODE_RANGE = (
+    "检索策略共两档：固定(FIXED)=策略完全按订阅预设，retrieval_mode/top_k/"
+    "score_threshold/vector_weight 与 rerank/with_graph/graph_source_chunks 这些入参传了不生效；"
+    "自定义传参(CUSTOM)=允许覆盖上述策略类入参（能力开关还要订阅里开了才开放）。"
+    "知识库范围共两档：指定知识库(FIXED)=范围由订阅定死，不要传 kb_ids；"
+    "Agent 自选(DISCOVER)=可以传 kb_ids 限定本次检索的库。")
+
+
+def _mode_hint(profile: Any) -> str:
+    """「此刻生效的是哪种模式 + 模式一共有哪些」，拼到 query 描述尾部。
+
+    schema 被裁剪过之后，固定策略订阅的 agent 只会看到一个光秃秃的 query，压根不知道是
+    因为订阅锁死了还是工具本来就这么多参数；两种模式的 agent 也无从对照自己落在哪一档。
+    query 是唯一任何画像下都留在 schema 里的入参，说明挂在这儿不会被裁掉。
+    """
+    if not profile:
+        return ("\n【当前生效模式】未能读取该订阅的配置，两种模式都可能，下列参数不一定会生效。"
+                f"\n{_MODE_RANGE}")
+    strategy = str(profile.get("strategy_mode") or "").upper()
+    scope = str(profile.get("kb_scope_mode") or "").upper()
+    strategy_text = ("自定义传参(CUSTOM)，策略类入参可以覆盖" if strategy == _STRATEGY_CUSTOM
+                     else "固定(FIXED)，策略类与能力开关入参都不开放（传了不生效）")
+    scope_text = ("Agent 自选(DISCOVER)，可传 kb_ids 限定本次库" if scope == _SCOPE_DISCOVER
+                  else "指定知识库(FIXED)，范围已由订阅定死，不要传 kb_ids")
+    return (f"\n【当前生效模式】检索策略={strategy_text}；知识库范围={scope_text}。\n{_MODE_RANGE}")
+
+
 def _allowed_params(profile: Any) -> tuple[list[str], str]:
     """按画像算出 kb_search 该暴露哪些入参，外加一段给 agent 看的说明。
 
@@ -321,10 +372,13 @@ def _allowed_params(profile: Any) -> tuple[list[str], str]:
     return allowed, " ".join(notes)
 
 
-def _shape_kb_search(tool: Any, allowed: list[str], note: str) -> Any:
-    """按 allowed 过滤 inputSchema.properties，并把画像说明拼到 description 末尾。"""
+def _shape_kb_search(tool: Any, allowed: list[str], note: str, mode_text: str = "") -> Any:
+    """按 allowed 过滤 inputSchema.properties，模式说明拼进 query，画像说明拼到 description 末尾。"""
     schema = copy.deepcopy(dict(tool.input_schema or {}))
     props = {k: v for k, v in (schema.get("properties") or {}).items() if k in allowed}
+    query = props.get("query")
+    if isinstance(query, dict) and mode_text:
+        query["description"] = f"{(query.get('description') or '').strip()}{mode_text}"
     schema["properties"] = props
     schema["required"] = [k for k in (schema.get("required") or []) if k in props] or ["query"]
     desc = (tool.description or "").strip()

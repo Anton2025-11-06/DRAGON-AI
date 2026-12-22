@@ -7,19 +7,18 @@
  * - 「新建/编辑」弹窗里配：开放哪些知识库（按 use ACL 过滤）、暴露方式（REST/MCP）、
  *   策略模式（固定策略 FIXED / 允许调用方传参 CUSTOM）与检索策略、每分钟限流；
  * - 「详情」抽屉展示明文 token（不过期、可随时查看）与拼好的 REST / MCP 调用地址，
- *   一键复制，并给一段可粘贴的调用示例。
+ *   一键复制，并给一段可粘贴的调用示例；地址前缀（IP / 端口）可以在抽屉里手填，留空则按
+ *   「后端识别的对外地址 > 当前页面 origin」择优（后端在容器里看到的是 172.18.0.x:9002，
+ *   既出不了宿主机也不是对外端口，不能用），改完下面所有地址与示例同步刷新；
+ *   抽屉底部还能直接调 REST 两个接口与 MCP 握手/取工具（见 DebugPanel.vue）。
  *
  * 真正对外暴露的调用线（POST /api/rag/subscription-retrieve 与 MCP /api/rag/mcp*）都
  * 统一经网关鉴权限流后转发到 service_rag，本页面只负责配置，不代替第三方发起调用。
  */
 import type { KbOption } from '../doc/api';
-import type {
-  KbSubResp,
-  KbSubSaveReq,
-  KbSubStrategy,
-} from './api';
+import type { KbSubResp, KbSubSaveReq, KbSubStrategy } from './api';
 
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 
 import { useAccess } from '@vben/access';
 
@@ -71,6 +70,18 @@ import {
   STRATEGY_MODE_OPTIONS,
   UpdateKbSub,
 } from './api';
+import {
+  backendBaseUrl,
+  composeBase,
+  loadBaseOverride,
+  pageOrigin,
+  pagePort,
+  resolveBase,
+  saveBaseOverride,
+  splitOrigin,
+  withBase,
+} from './call-urls';
+import DebugPanel from './DebugPanel.vue';
 
 const { hasPermission } = useAccess();
 const canList = computed(() => hasPermission('ai:kb:sub:list'));
@@ -122,7 +133,12 @@ const columns: any[] = [
   { title: '策略模式', key: 'strategyMode', width: 120 },
   { title: '限流/次分', dataIndex: 'rateLimit', key: 'rateLimit', width: 90 },
   { title: '调用次数', dataIndex: 'totalCalls', key: 'totalCalls', width: 90 },
-  { title: '最近调用', dataIndex: 'lastUsedTime', key: 'lastUsedTime', width: 160 },
+  {
+    title: '最近调用',
+    dataIndex: 'lastUsedTime',
+    key: 'lastUsedTime',
+    width: 160,
+  },
   { title: '创建时间', dataIndex: 'createTime', key: 'createTime', width: 160 },
   { title: '操作', key: 'action', width: 220, fixed: 'right' },
 ];
@@ -135,7 +151,10 @@ const kbOptions = ref<KbOption[]>([]);
 const chatModelOptions = ref<any[]>([]);
 const rerankModelOptions = ref<any[]>([]);
 
-function emptyStrategy(): Required<Pick<KbSubStrategy, 'top_k' | 'graph_depth' | 'graph_scale'>> & KbSubStrategy {
+function emptyStrategy(): Required<
+  Pick<KbSubStrategy, 'top_k' | 'graph_depth' | 'graph_scale'>
+> &
+  KbSubStrategy {
   return {
     retrieval_mode: 'HYBRID',
     top_k: 5,
@@ -259,19 +278,23 @@ function capNote(on: boolean | undefined, label: string, key: string) {
 }
 
 const rerankCapNote = computed(() =>
-  capNote(form.strategy.rerank, '重排', 'rerank'));
+  capNote(form.strategy.rerank, '重排', 'rerank'),
+);
 const graphCapNote = computed(() =>
-  capNote(form.strategy.with_graph, '走图谱增强', 'with_graph'));
+  capNote(form.strategy.with_graph, '走图谱增强', 'with_graph'),
+);
 // 反查原文与两颗主开关同构，自己也是一道闸门：关了连入参都不暴露
 const sourceChunksCapNote = computed(() =>
-  capNote(form.strategy.graph_source_chunks, '反查原文', 'graph_source_chunks'));
+  capNote(form.strategy.graph_source_chunks, '反查原文', 'graph_source_chunks'),
+);
 
 function validateForm(): null | string {
   if (!form.name.trim()) return '请输入订阅名称';
   // DISCOVER 模式库范围由 agent 运行时自选，kb_ids 可留空；FIXED 必须至少选一个
   if (form.kbScopeMode !== KB_SCOPE_DISCOVER && form.kbIds.length === 0)
     return '请至少选择一个知识库';
-  if (form.exposeTypes.length === 0) return '请至少选择一种暴露方式（REST / MCP）';
+  if (form.exposeTypes.length === 0)
+    return '请至少选择一种暴露方式（REST / MCP）';
   const s = form.strategy;
   if (form.strategyMode === STRATEGY_FIXED && !s.top_k)
     return '固定策略必须配置召回条数（TopK）';
@@ -383,7 +406,8 @@ const callableParams = computed(() => {
     list.push('retrieval_mode', 'top_k', 'score_threshold', 'vector_weight');
     // 能力开关本身也开放：订阅里开了才给，agent 逐次决定要不要启用
     if (d.strategy?.rerank) list.push('rerank');
-    if (d.strategy?.with_graph) list.push('with_graph', 'graph_depth', 'graph_scale');
+    if (d.strategy?.with_graph)
+      list.push('with_graph', 'graph_depth', 'graph_scale');
     // 反查原文靠自己的开关开放（与 with_graph 同时开着才进 schema）
     if (d.strategy?.with_graph && d.strategy?.graph_source_chunks)
       list.push('graph_source_chunks');
@@ -398,15 +422,93 @@ const callableParamsHint = computed(() => {
   if (d.strategyMode !== STRATEGY_CUSTOM) {
     return `调用侧只能传 ${list.join(' / ')}（检索参数都固化在订阅里）`;
   }
-  const tail = d.strategy?.rerank || d.strategy?.with_graph
-    ? '，其中 rerank / with_graph / graph_source_chunks 默认不启用，需显式传 true 才走那一路'
-    : '';
+  const tail =
+    d.strategy?.rerank || d.strategy?.with_graph
+      ? '，其中 rerank / with_graph / graph_source_chunks 默认不启用，需显式传 true 才走那一路'
+      : '';
   return `调用侧可传 ${list.join(' / ')}（数值越界会被夹到边界）${tail}`;
 });
 
+/**
+ * 对外调用地址的 base 择优（后端 build_call_urls 拼的那份很可能是容器地址）：
+ * 手动填写 > 后端识别出的对外地址（且不像容器内部地址）> 当前页面入口。
+ * 第三条是关键：浏览器地址栏里的 host:port（就是网关对外那个入口，例如 :12345）
+ * 本来就是第三方能用的地址，而容器里的 172.18.0.x:9002 出不了宿主机。
+ *
+ * 手填不做「一个自由文本框」：要的是 IP/域名 与 端口 两格，填完实时生效（不点应用），
+ * 下面预览直接给出拼好的完整地址——用户要确认的就是这一条能不能递给第三方。
+ */
+const pageBase = ref(pageOrigin());
+const pageSplit = splitOrigin(pageOrigin());
+const pageDefaultPort = ref(pagePort());
+const storedBase = splitOrigin(loadBaseOverride());
+const baseHost = ref(storedBase.host);
+const basePort = ref<number | undefined>(
+  storedBase.port ? Number(storedBase.port) : undefined,
+);
+
+const manualBase = computed(() =>
+  composeBase(baseHost.value, basePort.value ?? pageDefaultPort.value),
+);
+// 填了 IP 但拼不出合法地址：不能静默沿用旧值，得让用户知道下面那几条还是原来的地址
+const invalidManual = computed(
+  () => Boolean(baseHost.value.trim()) && !manualBase.value,
+);
+
+const effectiveBase = computed(() =>
+  resolveBase(backendBaseUrl(detail.value), manualBase.value, pageBase.value),
+);
+
+const BASE_SOURCE_LABEL: Record<string, string> = {
+  manual: '手动填写',
+  backend: '后端按请求头识别',
+  page: '当前页面入口',
+};
+const baseSourceLabel = computed(
+  () =>
+    BASE_SOURCE_LABEL[effectiveBase.value.source] || effectiveBase.value.source,
+);
+
+// 手填值只为了改展示地址，本机记住就行（不是订阅配置，不写库）
+watch([baseHost, basePort], () => saveBaseOverride(manualBase.value));
+
+const displayRestUrl = computed(() =>
+  withBase(detail.value?.restUrl, effectiveBase.value.base),
+);
+const displayRestListUrl = computed(() =>
+  withBase(detail.value?.restListUrl, effectiveBase.value.base),
+);
+const displayMcpStreamUrl = computed(() =>
+  withBase(detail.value?.mcpUrls?.streamable, effectiveBase.value.base),
+);
+const displayMcpSseUrl = computed(() =>
+  withBase(detail.value?.mcpUrls?.sse, effectiveBase.value.base),
+);
+
+/** 预览行：拿不到 REST 地址（这条订阅没开 REST）时用固定路径拼一份，保证端口看得见 */
+const previewRestUrl = computed(() =>
+  withBase(
+    detail.value?.restUrl || '/api/rag/subscription-retrieve',
+    effectiveBase.value.base,
+  ),
+);
+
+function usePageBase() {
+  baseHost.value = pageSplit.host;
+  basePort.value = pageSplit.port ? Number(pageSplit.port) : undefined;
+  message.success(`已改用当前页面入口 ${manualBase.value}`);
+}
+
+function clearBaseOverride() {
+  baseHost.value = '';
+  basePort.value = undefined;
+  message.success('已恢复自动判定');
+}
+
 const restExample = computed(() => {
   const d = detail.value;
-  if (!d?.restUrl) return '';
+  const url = displayRestUrl.value;
+  if (!d || !url) return '';
   const allowed = callableParams.value;
   const body: Record<string, any> = { query: '你的问题' };
   if (allowed.includes('kb_ids')) body.kb_ids = [1, 2];
@@ -416,7 +518,7 @@ const restExample = computed(() => {
   if (allowed.includes('with_graph')) body.with_graph = true;
   if (allowed.includes('graph_source_chunks')) body.graph_source_chunks = true;
   return [
-    `curl -X POST '${d.restUrl}' \\`,
+    `curl -X POST '${url}' \\`,
     `  -H 'Content-Type: application/json' \\`,
     `  -H 'X-Sub-Token: ${d.subToken}' \\`,
     `  -d '${JSON.stringify(body)}'`,
@@ -425,21 +527,21 @@ const restExample = computed(() => {
 
 const restListExample = computed(() => {
   const d = detail.value;
-  if (!d?.restListUrl) return '';
-  return [
-    `curl -X GET '${d.restListUrl}' \\`,
-    `  -H 'X-Sub-Token: ${d.subToken}'`,
-  ].join('\n');
+  const url = displayRestListUrl.value;
+  if (!d || !url) return '';
+  return [`curl -X GET '${url}' \\`, `  -H 'X-Sub-Token: ${d.subToken}'`].join(
+    '\n',
+  );
 });
 
 const mcpConfig = computed(() => {
-  const d = detail.value;
-  const urls = d?.mcpUrls || {};
+  const streamable = displayMcpStreamUrl.value;
+  const sse = displayMcpSseUrl.value;
   const items: Record<string, any> = {};
-  if (urls.streamable) {
-    items['kb-subscription'] = { url: urls.streamable };
-  } else if (urls.sse) {
-    items['kb-subscription'] = { url: urls.sse, transport: 'sse' };
+  if (streamable) {
+    items['kb-subscription'] = { url: streamable };
+  } else if (sse) {
+    items['kb-subscription'] = { url: sse, transport: 'sse' };
   }
   return Object.keys(items).length
     ? JSON.stringify({ mcpServers: items }, null, 2)
@@ -503,8 +605,13 @@ onMounted(() => {
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'kbNames'">
             <Space :size="4" wrap>
-              <Tag v-if="record.kbScopeMode === 'DISCOVER'" color="cyan">Agent 自选</Tag>
-              <Tag v-for="(n, i) in (record.kbNames || []).slice(0, 3)" :key="i">
+              <Tag v-if="record.kbScopeMode === 'DISCOVER'" color="cyan"
+                >Agent 自选</Tag
+              >
+              <Tag
+                v-for="(n, i) in (record.kbNames || []).slice(0, 3)"
+                :key="i"
+              >
                 {{ n }}
               </Tag>
               <span v-if="(record.kbNames || []).length > 3" class="more-hint">
@@ -522,16 +629,24 @@ onMounted(() => {
           </template>
           <template v-else-if="column.key === 'exposeTypes'">
             <Space :size="4">
-              <Tag v-if="(record.exposeTypes || []).includes('REST')" color="blue">
+              <Tag
+                v-if="(record.exposeTypes || []).includes('REST')"
+                color="blue"
+              >
                 REST
               </Tag>
-              <Tag v-if="(record.exposeTypes || []).includes('MCP')" color="purple">
+              <Tag
+                v-if="(record.exposeTypes || []).includes('MCP')"
+                color="purple"
+              >
                 MCP
               </Tag>
             </Space>
           </template>
           <template v-else-if="column.key === 'strategyMode'">
-            <Tag :color="record.strategyMode === 'FIXED' ? 'geekblue' : 'orange'">
+            <Tag
+              :color="record.strategyMode === 'FIXED' ? 'geekblue' : 'orange'"
+            >
               {{ record.strategyMode === 'FIXED' ? '固定策略' : '自定义传参' }}
             </Tag>
           </template>
@@ -584,17 +699,28 @@ onMounted(() => {
           <div class="section-heading">
             <div>
               <div class="section-title">基础信息</div>
-              <div class="section-description">订阅名称与对外调用的每分钟限流</div>
+              <div class="section-description">
+                订阅名称与对外调用的每分钟限流
+              </div>
             </div>
           </div>
           <div class="form-grid">
             <div class="form-item item-half">
               <span class="form-label">订阅名称 <b class="req">*</b></span>
-              <Input v-model:value="form.name" :maxlength="128" placeholder="唯一标识" />
+              <Input
+                v-model:value="form.name"
+                :maxlength="128"
+                placeholder="唯一标识"
+              />
             </div>
             <div class="form-item item-half">
               <span class="form-label">每分钟限流（0=不限）</span>
-              <InputNumber v-model:value="form.rateLimit" :min="0" :max="100000" class="grow" />
+              <InputNumber
+                v-model:value="form.rateLimit"
+                :min="0"
+                :max="100000"
+                class="grow"
+              />
             </div>
             <div class="form-item item-full">
               <span class="form-label">备注</span>
@@ -614,16 +740,23 @@ onMounted(() => {
             <div>
               <div class="section-title">知识库范围与暴露</div>
               <div class="section-description">
-                指定知识库=只开放勾选的库；Agent 自选=由 agent 检索时自行限定范围
+                指定知识库=只开放勾选的库；Agent 自选=由 agent
+                检索时自行限定范围
               </div>
             </div>
           </div>
           <div class="form-grid">
             <div class="form-item item-full">
               <span class="form-label">知识库范围</span>
-              <Radio.Group v-model:value="form.kbScopeMode" :options="KB_SCOPE_OPTIONS" />
+              <Radio.Group
+                v-model:value="form.kbScopeMode"
+                :options="KB_SCOPE_OPTIONS"
+              />
             </div>
-            <div v-if="form.kbScopeMode === KB_SCOPE_FIXED" class="form-item item-full">
+            <div
+              v-if="form.kbScopeMode === KB_SCOPE_FIXED"
+              class="form-item item-full"
+            >
               <span class="form-label">开放的知识库 <b class="req">*</b></span>
               <Select
                 v-model:value="form.kbIds"
@@ -637,13 +770,17 @@ onMounted(() => {
             </div>
             <div v-else class="form-item item-full">
               <div class="scope-hint">
-                Agent 自选：外部 agent 先用 list_knowledge_bases 拿到你有权限的知识库
-                （名称 + 用途边界），检索时自行传 kb_ids 限定范围（始终不会超出你的可见库）。
+                Agent 自选：外部 agent 先用 list_knowledge_bases
+                拿到你有权限的知识库 （名称 + 用途边界），检索时自行传 kb_ids
+                限定范围（始终不会超出你的可见库）。
               </div>
             </div>
             <div class="form-item item-full">
               <span class="form-label">暴露方式 <b class="req">*</b></span>
-              <Checkbox.Group v-model:value="form.exposeTypes" :options="EXPOSE_OPTIONS" />
+              <Checkbox.Group
+                v-model:value="form.exposeTypes"
+                :options="EXPOSE_OPTIONS"
+              />
             </div>
           </div>
         </section>
@@ -653,165 +790,183 @@ onMounted(() => {
           <div class="section-heading">
             <div>
               <div class="section-title">检索策略</div>
-              <div class="section-description">召回形态参数与两颗能力开关（重排 / 图谱增强）</div>
+              <div class="section-description">
+                召回形态参数与两颗能力开关（重排 / 图谱增强）
+              </div>
             </div>
           </div>
           <div class="form-grid">
             <div class="form-item item-full">
               <span class="form-label">策略模式</span>
-              <Radio.Group v-model:value="form.strategyMode" :options="STRATEGY_MODE_OPTIONS" />
+              <Radio.Group
+                v-model:value="form.strategyMode"
+                :options="STRATEGY_MODE_OPTIONS"
+              />
             </div>
           </div>
 
-        <div class="strategy-tip">
-          <Alert
-            v-if="form.strategyMode === STRATEGY_FIXED"
-            type="info"
-            show-icon
-            message="固定策略：以下参数固化在订阅中，调用方无法覆盖；打开的重排/图谱增强会被强制启用。"
-          />
-          <Alert
-            v-else
-            type="warning"
-            show-icon
-            message="自定义传参：以下为调用方未传时的默认值，形态参数可被覆盖；重排/图谱增强
+          <div class="strategy-tip">
+            <Alert
+              v-if="form.strategyMode === STRATEGY_FIXED"
+              type="info"
+              show-icon
+              message="固定策略：以下参数固化在订阅中，调用方无法覆盖；打开的重排/图谱增强会被强制启用。"
+            />
+            <Alert
+              v-else
+              type="warning"
+              show-icon
+              message="自定义传参：以下为调用方未传时的默认值，形态参数可被覆盖；重排/图谱增强
             开关打开后会把同名入参开放给调用方，但默认不启用——rerank / with_graph /
             graph_source_chunks 都必须由 agent 显式传 true 才走那一路。"
-          />
-        </div>
+            />
+          </div>
 
-        <!-- 检索策略（内层键 snake_case，随订阅落库）：形态参数一行四列 -->
-        <div class="form-grid strategy-grid">
-          <div class="form-item item-quarter">
-            <span class="form-label">检索模式</span>
-            <Select
-              v-model:value="form.strategy.retrieval_mode"
-              :options="RETRIEVE_MODE_OPTIONS"
-              placeholder="默认"
-              allow-clear
-              class="grow"
-            />
-          </div>
-          <div class="form-item item-quarter">
-            <span class="form-label">TopK</span>
-            <InputNumber v-model:value="form.strategy.top_k" :min="1" :max="100" class="grow" />
-          </div>
-          <div class="form-item item-quarter">
-            <span class="form-label">相似度阈值</span>
-            <InputNumber
-              v-model:value="form.strategy.score_threshold"
-              :min="0"
-              :max="1"
-              :step="0.05"
-              placeholder="默认"
-              class="grow"
-            />
-          </div>
-          <div class="form-item item-quarter">
-            <span class="form-label">向量路权重</span>
-            <InputNumber
-              v-model:value="form.strategy.vector_weight"
-              :min="0"
-              :max="1"
-              :step="0.1"
-              placeholder="默认"
-              class="grow"
-            />
-          </div>
-        </div>
-
-        <!-- 两颗能力开关各自独占一行：开关 + 语义说明 + 配套参数收在同一块里 -->
-        <div class="cap-row">
-          <div class="cap-head">
-            <Tooltip title="向量+关键词召回之后再过一遍重排模型打分">
-              <span class="cap-name">重排</span>
-            </Tooltip>
-            <Switch v-model:checked="form.strategy.rerank" />
-            <span class="cap-note" :class="{ 'cap-note--off': !form.strategy.rerank }">
-              {{ rerankCapNote }}
-            </span>
-          </div>
-          <div v-if="form.strategy.rerank" class="form-grid cap-body">
-            <div class="form-item item-half">
-              <span class="form-label">重排模型 <b class="req">*</b></span>
-              <Select
-                v-model:value="form.strategy.rerank_model_id"
-                :options="rerankModelOptions"
-                placeholder="选择重排模型（必选）"
-                class="grow"
-                show-search
-                option-filter-prop="label"
-                allow-clear
-              />
-              <span class="cap-subnote">
-                {{
-                  form.strategyMode === STRATEGY_CUSTOM
-                    ? '模型固定取订阅里这个；调用方只能显式传 rerank=true 启用，不能换模型'
-                    : '调用侧只读，不会出现在对外入参里'
-                }}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <div class="cap-row">
-          <div class="cap-head">
-            <Tooltip title="叠加图谱检索那一路（仅文档型库生效、需已构建图谱）">
-              <span class="cap-name">图谱增强</span>
-            </Tooltip>
-            <Switch
-              v-model:checked="form.strategy.with_graph"
-              :disabled="form.kbIds.length > 0 && !graphAvailable"
-            />
-            <span class="cap-note" :class="{ 'cap-note--off': !form.strategy.with_graph }">
-              {{ graphCapNote }}
-            </span>
-          </div>
-          <div v-if="form.strategy.with_graph" class="form-grid cap-body">
-            <div class="form-item item-half">
-              <span class="form-label">对话模型 <b class="req">*</b></span>
-              <Select
-                v-model:value="form.strategy.chat_model_id"
-                :options="chatModelOptions"
-                placeholder="图谱抽词/问答模型（必选）"
-                class="grow"
-                show-search
-                option-filter-prop="label"
-                allow-clear
-              />
-              <span class="cap-subnote">
-                {{
-                  form.strategyMode === STRATEGY_CUSTOM
-                    ? '模型固定取订阅里这个；调用方只能显式传 with_graph=true 启用，不能换模型'
-                    : '调用侧只读，不会出现在对外入参里'
-                }}
-              </span>
-            </div>
+          <!-- 检索策略（内层键 snake_case，随订阅落库）：形态参数一行四列 -->
+          <div class="form-grid strategy-grid">
             <div class="form-item item-quarter">
-              <span class="form-label">图谱深度</span>
-              <InputNumber
-                v-model:value="form.strategy.graph_depth"
-                :min="1"
-                :max="4"
+              <span class="form-label">检索模式</span>
+              <Select
+                v-model:value="form.strategy.retrieval_mode"
+                :options="RETRIEVE_MODE_OPTIONS"
+                placeholder="默认"
+                allow-clear
                 class="grow"
               />
             </div>
             <div class="form-item item-quarter">
-              <span class="form-label">图谱规模</span>
+              <span class="form-label">TopK</span>
               <InputNumber
-                v-model:value="form.strategy.graph_scale"
+                v-model:value="form.strategy.top_k"
                 :min="1"
                 :max="100"
                 class="grow"
               />
             </div>
-            <div class="form-item item-full cap-extra">
-              <span class="form-label">反查原文</span>
-              <Switch v-model:checked="form.strategy.graph_source_chunks" />
-              <span class="cap-subnote">{{ sourceChunksCapNote }}</span>
+            <div class="form-item item-quarter">
+              <span class="form-label">相似度阈值</span>
+              <InputNumber
+                v-model:value="form.strategy.score_threshold"
+                :min="0"
+                :max="1"
+                :step="0.05"
+                placeholder="默认"
+                class="grow"
+              />
+            </div>
+            <div class="form-item item-quarter">
+              <span class="form-label">向量路权重</span>
+              <InputNumber
+                v-model:value="form.strategy.vector_weight"
+                :min="0"
+                :max="1"
+                :step="0.1"
+                placeholder="默认"
+                class="grow"
+              />
             </div>
           </div>
-        </div>
+
+          <!-- 两颗能力开关各自独占一行：开关 + 语义说明 + 配套参数收在同一块里 -->
+          <div class="cap-row">
+            <div class="cap-head">
+              <Tooltip title="向量+关键词召回之后再过一遍重排模型打分">
+                <span class="cap-name">重排</span>
+              </Tooltip>
+              <Switch v-model:checked="form.strategy.rerank" />
+              <span
+                class="cap-note"
+                :class="{ 'cap-note--off': !form.strategy.rerank }"
+              >
+                {{ rerankCapNote }}
+              </span>
+            </div>
+            <div v-if="form.strategy.rerank" class="form-grid cap-body">
+              <div class="form-item item-half">
+                <span class="form-label">重排模型 <b class="req">*</b></span>
+                <Select
+                  v-model:value="form.strategy.rerank_model_id"
+                  :options="rerankModelOptions"
+                  placeholder="选择重排模型（必选）"
+                  class="grow"
+                  show-search
+                  option-filter-prop="label"
+                  allow-clear
+                />
+                <span class="cap-subnote">
+                  {{
+                    form.strategyMode === STRATEGY_CUSTOM
+                      ? '模型固定取订阅里这个；调用方只能显式传 rerank=true 启用，不能换模型'
+                      : '调用侧只读，不会出现在对外入参里'
+                  }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="cap-row">
+            <div class="cap-head">
+              <Tooltip
+                title="叠加图谱检索那一路（仅文档型库生效、需已构建图谱）"
+              >
+                <span class="cap-name">图谱增强</span>
+              </Tooltip>
+              <Switch
+                v-model:checked="form.strategy.with_graph"
+                :disabled="form.kbIds.length > 0 && !graphAvailable"
+              />
+              <span
+                class="cap-note"
+                :class="{ 'cap-note--off': !form.strategy.with_graph }"
+              >
+                {{ graphCapNote }}
+              </span>
+            </div>
+            <div v-if="form.strategy.with_graph" class="form-grid cap-body">
+              <div class="form-item item-half">
+                <span class="form-label">对话模型 <b class="req">*</b></span>
+                <Select
+                  v-model:value="form.strategy.chat_model_id"
+                  :options="chatModelOptions"
+                  placeholder="图谱抽词/问答模型（必选）"
+                  class="grow"
+                  show-search
+                  option-filter-prop="label"
+                  allow-clear
+                />
+                <span class="cap-subnote">
+                  {{
+                    form.strategyMode === STRATEGY_CUSTOM
+                      ? '模型固定取订阅里这个；调用方只能显式传 with_graph=true 启用，不能换模型'
+                      : '调用侧只读，不会出现在对外入参里'
+                  }}
+                </span>
+              </div>
+              <div class="form-item item-quarter">
+                <span class="form-label">图谱深度</span>
+                <InputNumber
+                  v-model:value="form.strategy.graph_depth"
+                  :min="1"
+                  :max="4"
+                  class="grow"
+                />
+              </div>
+              <div class="form-item item-quarter">
+                <span class="form-label">图谱规模</span>
+                <InputNumber
+                  v-model:value="form.strategy.graph_scale"
+                  :min="1"
+                  :max="100"
+                  class="grow"
+                />
+              </div>
+              <div class="form-item item-full cap-extra">
+                <span class="form-label">反查原文</span>
+                <Switch v-model:checked="form.strategy.graph_source_chunks" />
+                <span class="cap-subnote">{{ sourceChunksCapNote }}</span>
+              </div>
+            </div>
+          </div>
         </section>
       </div>
     </Modal>
@@ -830,13 +985,33 @@ onMounted(() => {
             {{ detail.description || '（无备注）' }}
           </p>
           <div class="detail-meta">
-            <div><span>策略模式</span><strong>{{ detail.strategyMode === 'FIXED' ? '固定策略' : '自定义传参' }}</strong></div>
-            <div><span>知识库范围</span><strong>{{ detail.kbScopeMode === 'DISCOVER' ? 'Agent 自选' : '指定知识库' }}</strong></div>
-            <div><span>限流/次分</span><strong>{{ detail.rateLimit > 0 ? detail.rateLimit : '不限' }}</strong></div>
-            <div><span>累计调用</span><strong>{{ detail.totalCalls }}</strong></div>
+            <div>
+              <span>策略模式</span
+              ><strong>{{
+                detail.strategyMode === 'FIXED' ? '固定策略' : '自定义传参'
+              }}</strong>
+            </div>
+            <div>
+              <span>知识库范围</span
+              ><strong>{{
+                detail.kbScopeMode === 'DISCOVER' ? 'Agent 自选' : '指定知识库'
+              }}</strong>
+            </div>
+            <div>
+              <span>限流/次分</span
+              ><strong>{{
+                detail.rateLimit > 0 ? detail.rateLimit : '不限'
+              }}</strong>
+            </div>
+            <div>
+              <span>累计调用</span><strong>{{ detail.totalCalls }}</strong>
+            </div>
           </div>
           <div class="detail-meta">
-            <div><span>创建时间</span><strong>{{ detail.createTime || '—' }}</strong></div>
+            <div>
+              <span>创建时间</span
+              ><strong>{{ detail.createTime || '—' }}</strong>
+            </div>
           </div>
           <div class="kb-line">
             <span>开放知识库：</span>
@@ -857,58 +1032,119 @@ onMounted(() => {
           </div>
         </section>
 
-        <section v-if="detail.exposeTypes.includes('REST')" class="detail-block">
-          <div class="field-title">REST 接口（POST，token 走请求头 X-Sub-Token）</div>
+        <section class="detail-block">
+          <div class="field-title">对外调用地址（IP / 端口）</div>
+          <div class="copy-row">
+            <span class="url-tag">地址前缀</span>
+            <Input
+              v-model:value="baseHost"
+              placeholder="宿主机公网 IP / 内网 IP / 域名"
+              style="max-width: 240px"
+              allow-clear
+            />
+            <InputNumber
+              v-model:value="basePort"
+              :min="1"
+              :max="65535"
+              :placeholder="pageDefaultPort || '12345'"
+              style="width: 110px"
+            />
+            <Button size="small" @click="usePageBase">用页面地址</Button>
+            <Button size="small" @click="clearBaseOverride">恢复自动</Button>
+          </div>
+          <div class="base-preview">{{ previewRestUrl }}</div>
+          <p class="hint">
+            改完实时生效，下面几条 REST / MCP 地址与
+            curl、客户端配置都跟着变（只影响
+            本机展示与复制，不改订阅配置）。端口填对外入口那个（前端 nginx 的
+            UI_PORT，默认 12345），不是网关的 18000，更不是 rag 容器的 9002。
+          </p>
+          <p class="hint">
+            当前地址来自<b class="base-src">{{ baseSourceLabel }}</b
+            >；两格都留空即自动判定。 服务跑在 docker 网络里，后端自己看到的常是
+            172.18.0.x:9002 这种容器地址，
+            识别不了时直接走页面入口，不会再拿容器地址让人误拷；服务端也能用
+            <code>PUBLIC_BASE_URL</code> 写死一份。
+          </p>
+          <p v-if="invalidManual" class="hint base-error">
+            这个 IP / 域名拼不出合法地址，上面仍是自动判定的结果。
+          </p>
+        </section>
+
+        <section
+          v-if="detail.exposeTypes.includes('REST')"
+          class="detail-block"
+        >
+          <div class="field-title">
+            REST 接口（POST，token 走请求头 X-Sub-Token）
+          </div>
           <div class="copy-row">
             <span class="url-tag">检索</span>
-            <Input :value="detail.restUrl" readonly />
-            <Button @click="copyText(detail.restUrl)">
+            <Input :value="displayRestUrl" readonly />
+            <Button @click="copyText(displayRestUrl)">
               <template #icon><CopyOutlined /></template>
               复制
             </Button>
           </div>
-          <div v-if="detail.restListUrl" class="copy-row">
+          <div v-if="displayRestListUrl" class="copy-row">
             <span class="url-tag">库列表</span>
-            <Input :value="detail.restListUrl" readonly />
-            <Button @click="copyText(detail.restListUrl)">
+            <Input :value="displayRestListUrl" readonly />
+            <Button @click="copyText(displayRestListUrl)">
               <template #icon><CopyOutlined /></template>
               复制
             </Button>
           </div>
           <p class="hint">
-            先 GET <code>subscription-kb-list</code> 拿有权知识库（id/名称/用途边界），
-            再 POST <code>subscription-retrieve</code> 检索（与 MCP 同款）。{{ callableParamsHint }}。
+            先 GET
+            <code>subscription-kb-list</code> 拿有权知识库（id/名称/用途边界），
+            再 POST <code>subscription-retrieve</code> 检索（与 MCP 同款）。{{
+              callableParamsHint
+            }}。 回执里的
+            <code>effectiveMode</code>
+            会回本轮实际生效的策略模式、能力开关与参数值，
+            没被认的入参（含越界的 kb_ids）逐条写在 <code>warnings</code> 里。
           </p>
-          <pre v-if="restListExample" class="code-block">{{ restListExample }}</pre>
+          <pre v-if="restListExample" class="code-block">{{
+            restListExample
+          }}</pre>
           <pre v-if="restExample" class="code-block">{{ restExample }}</pre>
         </section>
 
         <section v-if="detail.exposeTypes.includes('MCP')" class="detail-block">
-          <div class="field-title">MCP 服务（SSE / Streamable HTTP，经网关转发）</div>
-          <div v-if="detail.mcpUrls?.streamable" class="copy-row">
+          <div class="field-title">
+            MCP 服务（SSE / Streamable HTTP，经网关转发）
+          </div>
+          <div v-if="displayMcpStreamUrl" class="copy-row">
             <span class="url-tag">Streamable</span>
-            <Input :value="detail.mcpUrls.streamable" readonly />
-            <Button @click="copyText(detail.mcpUrls.streamable)">
+            <Input :value="displayMcpStreamUrl" readonly />
+            <Button @click="copyText(displayMcpStreamUrl)">
               <template #icon><CopyOutlined /></template>
               复制
             </Button>
           </div>
-          <div v-if="detail.mcpUrls?.sse" class="copy-row">
+          <div v-if="displayMcpSseUrl" class="copy-row">
             <span class="url-tag">SSE</span>
-            <Input :value="detail.mcpUrls.sse" readonly />
-            <Button @click="copyText(detail.mcpUrls.sse)">
+            <Input :value="displayMcpSseUrl" readonly />
+            <Button @click="copyText(displayMcpSseUrl)">
               <template #icon><CopyOutlined /></template>
               复制
             </Button>
           </div>
           <p class="hint">
-            token 优先走请求头 <code>X-Sub-Token</code>，亦可内嵌在 URL 的 <code>?token=</code>。
-            MCP 客户端暴露 <code>list_knowledge_bases</code>（列出有权知识库与用途边界）与
-            <code>kb_search</code>；<code>kb_search</code> 的工具入参按这条订阅的配置动态裁剪：
-            {{ callableParamsHint }}。
+            token 优先走请求头 <code>X-Sub-Token</code>，亦可内嵌在 URL 的
+            <code>?token=</code>。 MCP 客户端暴露
+            <code>list_knowledge_bases</code>（列出有权知识库与用途边界）与
+            <code>kb_search</code>；<code>kb_search</code>
+            的工具入参按这条订阅的配置动态裁剪： {{ callableParamsHint }}。
           </p>
           <pre v-if="mcpConfig" class="code-block">{{ mcpConfig }}</pre>
         </section>
+
+        <DebugPanel
+          :detail="detail"
+          :callable-params="callableParams"
+          :debug-base="effectiveBase.base"
+        />
       </template>
       <Empty v-else-if="!detailLoading" description="没有详情数据" />
     </Drawer>
@@ -1131,6 +1367,29 @@ onMounted(() => {
   min-width: 76px;
   font-size: 12px;
   color: #555;
+}
+
+/* 地址来源标注：用户需要知道眼前这条地址是谁定的，不然不敢直接复制给第三方 */
+.base-src {
+  color: #1677ff;
+  font-weight: 600;
+  margin: 0 2px;
+}
+
+/* 手填后的完整地址预览：一眼能看清递出去的就是这一条 */
+.base-preview {
+  margin: 2px 0 6px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #f5f7fa;
+  border: 1px solid #ebedf0;
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.base-error {
+  color: #e5484d;
 }
 
 .code-block {

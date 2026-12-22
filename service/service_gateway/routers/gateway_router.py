@@ -87,6 +87,15 @@ async def proxy(service_name: str, path: str, request: Request):
     url = f"http://{ip}:{port}/{path}"
 
     headers = {k: v for k, v in request.headers.items() if k.lower() not in _EXCLUDED_HEADERS}
+    # 对外入口回写：下游 Host 会被 httpx 按上游地址重写成容器内地址（172.18.0.x:9002），
+    # 而知识订阅要把「调用方真能访问的 host:port」拼成 REST/MCP 地址，只能靠这组头。
+    # nginx 已带 X-Forwarded-Host 时以它为准（那是浏览器地址栏那一份），否则用本网关收到的 Host。
+    fwd_host = (request.headers.get("x-forwarded-host")
+                or request.headers.get("host") or "").split(",")[0].strip()
+    if fwd_host:
+        headers["X-Forwarded-Host"] = fwd_host
+    headers["X-Forwarded-Proto"] = (request.headers.get("x-forwarded-proto")
+                                    or request.url.scheme or "http").split(",")[0].strip()
     # 网关 TokenCheckMiddleware 校验通过后写入 scope["token"]
     # 跨服务，request.scope request.state读不到，改写到header下游消费用
     # 此处注入内部头 X-User-Token，下游可重复读，（覆盖客户端伪造值），下游服务直接读取即可，无需重复校验 token
