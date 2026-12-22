@@ -16,7 +16,7 @@ import {
   ToolOutlined,
 } from '@ant-design/icons-vue';
 import { compute, dict } from '@fast-crud/fast-crud';
-import { message, Modal, Tag } from 'ant-design-vue';
+import { message, Modal } from 'ant-design-vue';
 
 import { aclRowButton } from '#/plugin/fast-crud/acl-row';
 import { hiddenIdColumn, statusDict } from '#/plugin/fast-crud/shared';
@@ -42,8 +42,9 @@ const STDIO_UNSUPPORTED_AUTH = new Set(['DEVICE', 'OAUTH']);
 
 /**
  * CLI 托管这一类在本页做不了需要真建连的事：它的登录态只能在沙箱里产生（执行通道
- * 只在 service_harness 那边），而没走完那次登录就没有 token，本页的探测与拉工具清单
- * 必然失败。拿一个注定红的按钮摆在行上，只会让人反复改本来没写错的配置。
+ * 只在 service_harness 那边），而且厂商常常压根不把 token 交出来（登录态由 CLI 自己维护，
+ * 平台只登记认证状态）——本页既没法现场登录，也没有可注入的凭证去探测与拉工具清单。
+ * 拿一个注定红的按钮摆在行上，只会让人反复改本来没写错的配置。
  */
 const cliHosted = (row: any) => row?.authType === 'CLI';
 
@@ -58,15 +59,18 @@ const AUTH_HINTS: Record<string, { helper: string; placeholder: string }> = {
   CLI: {
     placeholder:
       '{"installCommand":"npm i -g xxx-cli","checkCommand":"command -v xxx",' +
-      '"loginCommand":"xxx auth login --device -y","statusCommand":"xxx auth status --format json",' +
-      '"statusMatchJson":{"authenticated":true},"tokenPath":"~/.xxx/token.json",' +
-      '"tokenField":"accessToken","authUrlDomain":"login.xxx.com"}',
+      '"loginCommand":"xxx auth login --device -y","logoutCommand":"xxx auth logout -y",' +
+      '"statusCommand":"xxx auth status --format json",' +
+      '"statusMatchJson":{"authenticated":true},"authUrlDomain":"login.xxx.com"}',
     helper:
-      '必填：loginCommand、statusCommand、登录判据（statusMatch 或 statusMatchJson）、' +
-      'token 取回口（tokenCommand 或 tokenPath）。登录命令得选不等本机回调的形态——沙箱里的 ' +
-      '127.0.0.1 不是用户浏览器那台机器，dws 用 --device。命令跑在沙箱里，只能在深度探索页现场认证；' +
-      '可选 installCommand/checkCommand/loginTimeout/pathExtra/' +
-      'loginEnv（跑命令前导出到沙箱 shell，如 DWS_CHANNEL）',
+      '必填：loginCommand、statusCommand、登录判据（statusMatch 或 statusMatchJson）。' +
+      '登录命令得选不等本机回调的形态——沙箱里的 ' +
+      '127.0.0.1 不是用户浏览器那台机器，dws 用 --device。' +
+      '不必填 token：这类登录态由 CLI 自己在沙箱里维护，平台只登记你认证过；' +
+      '厂商肯把 token 交出来时才填 tokenCommand/tokenPath（那就要真能读到）。' +
+      '建议填 logoutCommand：每次发起认证都先撤掉上一次那份，否则沙箱里残留的旧登录态' +
+      '会让第一次探针就命中，人没扫也报已认证。可选 installCommand/checkCommand/' +
+      'loginTimeout/pathExtra/loginEnv（跑命令前导出到沙箱 shell，如 DWS_CHANNEL）',
   },
   DEVICE: {
     placeholder:
@@ -126,6 +130,100 @@ function jsonRule(label: string) {
       }
     },
   };
+}
+
+/**
+ * 「填充示例」用的样板配置。
+ *
+ * placeholder 里那串示例是压成一行的，抄进文本域还得自己补换行；这里直接给展开好的
+ * 对象，交给 stringifyAuthJson 缩排成多行，用户改改值就能用，不必先跟括号搏斗。
+ */
+const SAMPLE_AUTH_CONFIG: Record<string, any> = {
+  CLI: {
+    installCommand: 'npm i -g xxx-cli',
+    checkCommand: 'command -v xxx-cli',
+    loginCommand: 'xxx-cli auth login --device -y',
+    logoutCommand: 'xxx-cli auth logout -y',
+    loginTimeout: 900,
+    statusCommand: 'xxx-cli auth status --format json',
+    statusMatchJson: { authenticated: true },
+    authUrlDomain: 'login.xxx.com',
+    pathExtra: '/usr/local/bin:/root/.npm-global/bin',
+    loginEnv: { XXX_LANG: 'zh' },
+    scanHint:
+      '在打开的页面里确认授权即可，确认后可以关掉标签页，回到这里等结果',
+  },
+  STATIC: {
+    fields: [{ key: 'API_KEY', label: 'API Key', secret: true }],
+    headers: { Authorization: { field: 'API_KEY', prefix: 'Bearer ' } },
+  },
+};
+
+/** STDIO 那两个框的样板：一个真跑得通的公共 server，比留空好抄 */
+const SAMPLE_STDIO = {
+  args: '["-y", "@modelcontextprotocol/server-filesystem", "/data"]',
+  command: 'npx',
+};
+
+/** 两种 HTTP 端点不通用，各给一条按形态写的地址 */
+const SAMPLE_URL = {
+  SSE: 'http://127.0.0.1:3000/sse',
+  STREAMABLE_HTTP: 'https://mcp.example.com/mcp',
+};
+
+/**
+ * 按当前「连接类型 + 认证方式」把示例填进空框，已有内容一律不动。
+ *
+ * 与 discoverEndpoints 同一条口径：只填空格子，不能把刚改对的那一项盖掉。两处故意不碰——
+ * OAuth/设备码的认证配置留空才是最优解（后端会自动发现），凭证取值是真密钥（填个假值只会
+ * 把一个本来能成的连接测成鉴权失败）。
+ */
+function fillSample(form: any) {
+  if (!form) {
+    return;
+  }
+  const filled: string[] = [];
+  const put = (key: string, label: string, value: string) => {
+    const current = form[key];
+    const blank =
+      current === undefined ||
+      current === null ||
+      String(current).trim() === '';
+    if (value && blank) {
+      form[key] = value;
+      filled.push(label);
+    }
+  };
+
+  const type = String(form.type || 'SSE');
+  if (type === 'STDIO') {
+    put('command', '启动命令', SAMPLE_STDIO.command);
+    put('args', '启动参数', SAMPLE_STDIO.args);
+  } else {
+    put(
+      'url',
+      '连接 URL',
+      type === 'STREAMABLE_HTTP' ? SAMPLE_URL.STREAMABLE_HTTP : SAMPLE_URL.SSE,
+    );
+  }
+
+  const authType = String(form.authType || '');
+  const sample = SAMPLE_AUTH_CONFIG[authType];
+  if (sample) {
+    put('authConfig', '认证配置', api.stringifyAuthJson(sample));
+  }
+  if (authType === 'DEVICE' || authType === 'OAUTH') {
+    message.info('OAuth / 设备码不必填认证配置：端点会在保存后自动发现');
+  }
+  if (authType === 'STATIC') {
+    message.info('凭证取值没给示例：那是真密钥，示例值只会把连接测成鉴权失败');
+  }
+
+  if (filled.length === 0) {
+    message.info('相关的框都已经填过了，没有需要补示例的空格');
+    return;
+  }
+  message.success(`已填入示例：${filled.join('、')}，改成真实值后再保存`);
 }
 
 export default function createCrudOptions(
@@ -318,6 +416,12 @@ export default function createCrudOptions(
               ) as unknown as boolean,
               click: ({ form }: any) => void discoverEndpoints(form),
             },
+            // “填充示例”：按当前连接类型与认证方式，把样板 JSON 展开填进还空着的框
+            fillSample: {
+              text: '填充示例',
+              order: 4.3,
+              click: ({ form }: any) => fillSample(form),
+            },
           },
         },
       },
@@ -490,7 +594,8 @@ export default function createCrudOptions(
             },
             helper:
               '选完方式，下面只出现这一种需要配的项；OAuth/设备码/CLI 的凭证不填这里，' +
-              '保存后点行上的「连接认证」扫码或登录，token 自动续期',
+              '保存后点行上的「连接认证」扫码或登录（前两种 token 自动续期，' +
+              'CLI 托管的登录态在沙箱里，过期只能重新登录）',
           },
           column: { width: 110 },
         },
@@ -558,30 +663,6 @@ export default function createCrudOptions(
           valueBuilder({ row, form, key }: any) {
             if (row) row[key] = '';
             if (form) form[key] = '';
-          },
-        },
-        authState: {
-          title: '我的认证状态',
-          type: 'text',
-          form: { show: false },
-          search: { show: false },
-          column: {
-            order: 45,
-            width: 120,
-            // 状态按「看列表这个人」算：USER 档认证每人一份，别人已认证不代表你能用
-            render: ({ row }: any) => {
-              if (!row.authType || row.authType === 'NONE') {
-                return h(Tag, {}, () => '无需认证');
-              }
-              // 嵌套三元会被 prettier 和 unicorn 同时拉扯，这里直接展平
-              let state = { color: 'orange', text: '未认证' };
-              if (row.authorized) {
-                state = { color: 'green', text: '已认证' };
-              } else if (row.authExpired) {
-                state = { color: 'red', text: '已过期' };
-              }
-              return h(Tag, { color: state.color }, () => state.text);
-            },
           },
         },
         status: {
