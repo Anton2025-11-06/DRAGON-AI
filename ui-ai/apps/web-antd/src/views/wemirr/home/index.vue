@@ -252,6 +252,25 @@ function traceSummaryHint(usage?: Partial<api.TraceSummary>): string {
   return bits.length > 1 ? bits.join(' · ') : '';
 }
 
+/**
+ * 这一轮的链路能不能看（isLatest：该气泡是否就是最后一条，由模板的 v-for index 传）。
+ *
+ * 统计条是实时累计的，但链路明细要等本轮收口才落库，running / stopping 任一为真
+ * 都说明还在往里写，此时给入口点开就是空白页，反倒像「系统没记到东西」。
+ * 历史回放的行几个字段都是 undefined，天然可看。
+ *
+ * HITL 挂起也算没结束：turn.interrupted 虽然关了流，但这一轮停在「等人作答」上，
+ * 链路只到抛出问题那一步，点开同样看不出东西，所以与作答表单同口径地按
+ * pending && !answered 暂扣入口（不能只看 pending：提交后 pending 不会被清、只置
+ * answered=true，拿它当闸门会让本轮永久失去查看入口）。再叠一层 isLatest：
+ * 表单本来就只在最新一条上渲染，用户改去问下一个问题时这条挂起已经作废，
+ * 而本轮明细其实已落库齐了，继续扣着只会把一个能看的链路杀成永久查不了。
+ */
+function traceViewable(msg: ChatMsg, isLatest: boolean): boolean {
+  if (msg.running || msg.stopping) return false;
+  return !(isLatest && !!msg.pending?.length && !msg.answered);
+}
+
 /** 工具行是否执行失败（state 非 success，或 denied/interrupted 这类非正常收口） */
 function toolFailed(seg: Segment): boolean {
   return (
@@ -2545,6 +2564,7 @@ export default defineComponent({
       nudgeHint,
       fmtTraceMs,
       traceSummaryHint,
+      traceViewable,
       toolFailed,
       openTrace,
       traceModal,
@@ -2968,7 +2988,9 @@ export default defineComponent({
               <span class="hermes-trace-text">{{
                 traceSummaryHint(msg.usage)
               }}</span>
+              <!-- 本轮没跑完、或正卡在等人作答上都不给点：链路明细是终态帧才落库的 -->
               <a-button
+                v-if="traceViewable(msg, idx === messages.length - 1)"
                 type="link"
                 size="small"
                 class="hermes-trace-btn"
