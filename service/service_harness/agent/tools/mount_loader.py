@@ -29,6 +29,7 @@ class MountBundle:
     skill_paths: list[str] = field(default_factory=list)
     # 挂载摘要（挂载了什么给模型看）：kbNames / kbList / mcpNames / toolNames / skillNames
     # kbList 比 kbNames 多带 id 与真实描述，供系统提示如实列举、并给 kb_search 的 kb_ids 供参
+    # mcpAuthPending：本轮没挂上、只差用户本人认证一遍的 MCP 连接（worker 据此发提醒帧）
     summary: dict[str, Any] = field(default_factory=dict)
 
 
@@ -178,11 +179,17 @@ async def load_mounted(login_user: dict, mounts: dict, *,
                    if any(i not in mcp_trusted for i in mcp_ids) else {})
     mcp_effective = _kept_ids(mcp_ids, mcp_visible, mcp_trusted)
     if mcp_effective:
-        # build_mcp_tools 按 id 自解析（连接名/连通性/停用），不依赖可见集
-        tools, names = await mcp_tools.build_mcp_tools(mcp_effective)
+        # build_mcp_tools 按 id 自解析（连接名/连通性/停用），不依赖可见集；
+        # 带 user_id 是因为 USER 档认证是每人一份的，挂错人的 token 就是越权
+        user_id = int((login_user or {}).get("user_id") or 0)
+        tools, names, pending = await mcp_tools.build_mcp_tools(mcp_effective, user_id)
         bundle.tools.extend(tools)
         if names:
             bundle.summary["mcpNames"] = names
+        # 只差认证的连接单列一份：提示词要拿它告知模型「该请用户去认证」，
+        # worker 还要据此发一帧让页面直接弹认证框（两者都不能把连接当成静默失效）
+        if pending:
+            bundle.summary["mcpAuthPending"] = pending
 
     # ---- 平台工具 → 每个工具一个实例 ----
     tool_trusted = {int(i) for i in (trusted.get("toolIds") or [])}

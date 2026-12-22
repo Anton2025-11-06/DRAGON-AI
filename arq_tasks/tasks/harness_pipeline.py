@@ -49,7 +49,7 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
 
     from arq_tasks.tasks.harness import (
         _compose_user_message, _parse_present_output_args, _publish,
-        _publish_nudge_frame, _run_with_stop_watch,
+        _publish_mcp_auth_frame, _publish_nudge_frame, _run_with_stop_watch,
     )
     from service.service_harness.agent import orch_pipelines
     from service.service_harness.agent.tools.mount_loader import load_mounted
@@ -110,6 +110,8 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
         stream = built["stream"]
         try:
             await _publish(turn_id, "turn.started", {})
+            # 各成员挂不上、只差认证的同一个连接只提醒一次（合并口径见 helper）
+            await _publish_mcp_auth_frame(turn_id, mounted_map.values())
 
             async def _consume_events() -> None:
                 async for evt in stream:

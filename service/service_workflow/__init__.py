@@ -4,6 +4,7 @@ from common.common_entity.response_schema import ApiResponse
 from common.common_log.log_init import log
 from fastapi import Depends
 
+from service.service_workflow.routers.mcp_auth_router import auth_router as mcp_auth_router
 from service.service_workflow.routers.mcp_router import router as mcp_router
 from service.service_workflow.routers.sandbox_router import router as sandbox_router
 from service.service_workflow.routers.skill_router import router as skill_router
@@ -29,7 +30,7 @@ from service.service_workflow.services.workflow_service import ensure_initialize
 app = create_app(
     service_name=SERVICE_WORKFLOW,
     default_port=SERVICE_WORKFLOW_PORT,
-    routers=[mcp_router, tool_router, sandbox_router, skill_router],
+    routers=[mcp_router, mcp_auth_router, tool_router, sandbox_router, skill_router],
     # workflow-files 上传经统一存储后端（local / oss），storage 段缺省即 local
     enable_storage=True,
     enbale_arq_workflow_redis=True,

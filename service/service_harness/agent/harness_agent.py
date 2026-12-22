@@ -218,6 +218,13 @@ def _mount_section(summary: dict | None) -> str:
     if summary.get("mcpNames"):
         mcps = "、".join(summary["mcpNames"])
         lines.append(f"- MCP 工具：mcp_ 前缀的工具（连接：{mcps}）。")
+    for m in (summary.get("mcpAuthPending") or []):
+        # 不写进提示词的话，模型只会看到“没有这个工具”，要么瞎编结果
+        # 要么去跑不相关的工具；说清原因它才会请用户去认证（页面同时弹认证框）
+        name = m.get("name") or m.get("id")
+        state = "登录态已过期" if m.get("expired") else "尚未完成连接认证"
+        lines.append(f"- MCP 连接「{name}」本轮未挂载（{state}）：不要重试相关工具，"
+                     "也不要编造它的结果；请用户到本页该连接上点「连接认证」后再问。")
     if summary.get("toolNames"):
         tools = "、".join(summary["toolNames"])
         lines.append(f"- 平台工具：tool_ 前缀的工具（{tools}）。")

@@ -41,6 +41,7 @@ import {
   ReloadOutlined,
   RightOutlined,
   RobotOutlined,
+  SafetyCertificateOutlined,
   SearchOutlined,
   SendOutlined,
   StopOutlined,
@@ -51,11 +52,42 @@ import { message } from 'ant-design-vue';
 import { getTraceId } from '#/api/request';
 
 import MarkdownRenderer from '../ai/workflow/components/debug/MarkdownRenderer.vue';
-import ComposerEditor from './ComposerEditor.vue';
 import * as api from './api';
+import ComposerEditor from './ComposerEditor.vue';
+
+/** MCP 现场连接认证弹窗（与管理页同一份，四种认证方式全吃在一个组件里） */
+const McpAuthModal = defineAsyncComponent(
+  () => import('../ai/agent/mcp/AuthModal.vue'),
+);
 
 /** 时间线片段：assistant 消息按到达顺序拆成思考/工具/文本/提醒四类块，各自可折叠 */
 type Segment =
+  | { active?: boolean; id: string; kind: 'thinking'; text: string }
+  | {
+      arguments: string;
+      /** 工具执行已完成（tool.result.completed 回填后置真，非 tool.completed）：控制对钩 vs 转圈 */
+      done: boolean;
+      /** 真执行段耗时（tool.result.completed 回填，只有 span 采集上线后的轮次有） */
+      durationMs?: number;
+      id: string;
+      kind: 'tool';
+      /** 模型在这次调用入参里写的用途（工具行标题首选文案，可能缺失） */
+      purpose?: string;
+      /** 结果摘要（后端截到 400 字，全文在链路弹窗里看） */
+      resultPreview?: string;
+      /** 执行结果状态 success/error/interrupted/denied（非 success 时工具行标红） */
+      state?: string;
+      tool: string;
+    }
+  | {
+      id: string;
+      kind: 'mcp-auth';
+      /**
+       * 本轮只差用户本人认证、因而没挂上的 MCP 连接。
+       * 与 nudge 同为“本轮的一个待办”：给个按钮让人当场解掉，而不是只留一句红字。
+       */
+      mcps: api.HarnessMcpAuthPending[];
+    }
   | {
       id: string;
       kind: 'nudge';
@@ -66,24 +98,7 @@ type Segment =
       text: string;
       unfinished?: number;
     }
-  | { kind: 'thinking'; id: string; text: string; active?: boolean }
-  | { kind: 'text'; id: string; text: string }
-  | {
-      kind: 'tool';
-      id: string;
-      tool: string;
-      arguments: string;
-      /** 工具执行已完成（tool.result.completed 回填后置真，非 tool.completed）：控制对钩 vs 转圈 */
-      done: boolean;
-      /** 真执行段耗时（tool.result.completed 回填，只有 span 采集上线后的轮次有） */
-      durationMs?: number;
-      /** 模型在这次调用入参里写的用途（工具行标题首选文案，可能缺失） */
-      purpose?: string;
-      /** 结果摘要（后端截到 400 字，全文在链路弹窗里看） */
-      resultPreview?: string;
-      /** 执行结果状态 success/error/interrupted/denied（非 success 时工具行标红） */
-      state?: string;
-    };
+  | { id: string; kind: 'text'; text: string };
 
 /** 工具技术名 → 中文动作名：模型没写 purpose 时的次级回落标题 */
 const TOOL_KIND_LABELS: Record<string, string> = {
@@ -392,12 +407,14 @@ export default defineComponent({
     HolderOutlined,
     LoadingOutlined,
     MarkdownRenderer,
+    McpAuthModal,
     MoreOutlined,
     PaperClipOutlined,
     PlusOutlined,
     ReloadOutlined,
     RightOutlined,
     RobotOutlined,
+    SafetyCertificateOutlined,
     SearchOutlined,
     // 预览库（docx/excel/pptx 解析器 + codemirror）有几 MB，只在真点开文件时才拉
     SandboxPreviewModal: defineAsyncComponent(
@@ -520,6 +537,91 @@ export default defineComponent({
     const kbOptions = ref<api.HarnessOptionItem[]>([]);
     const pickerSelected = ref<MountedItem[]>([]);
 
+    // ==================== MCP 现场连接认证 ====================
+    /**
+     * 认证弹窗（picker、命令面板、时间线提醒三处共用一个）。
+     * seq 只为强制重建组件：上一条连接留下的倒计时/轮询状态不能带到这一条。
+     */
+    const authModal = reactive({ id: 0, name: '', open: false, seq: 0 });
+    /**
+     * 认证成功后要补挂的那一条：认证只是从「想挂载」这个动作里长出来的一步，
+     * 扫完码得替用户把勾打上，不能让人再点一次。
+     */
+    let pendingMount: null | {
+      key: string;
+      name: string;
+      target: 'command' | 'picker';
+    } = null;
+
+    /** 这条 MCP 是否还差本人认证（无需认证/已认证为 false；字段缺省按该提醒的算） */
+    function mcpNeedsAuth(item?: api.HarnessOptionItem): boolean {
+      if (!item) return false;
+      const type = String(item.authType || 'NONE').toUpperCase();
+      return type !== 'NONE' && item.authorized !== true;
+    }
+
+    /** 徽章文案：过期与从未认证分开说——前者要的是「重扫」，语气更该急一点 */
+    function mcpAuthLabel(item?: api.HarnessOptionItem): string {
+      if (!item || !mcpNeedsAuth(item)) return '';
+      return item.authExpired ? '登录已过期' : '未认证';
+    }
+
+    function startMcpAuth(
+      id: number,
+      name: string,
+      follow?: { key: string; name: string; target: 'command' | 'picker' },
+    ) {
+      authModal.id = id;
+      authModal.name = name;
+      authModal.seq += 1;
+      pendingMount = follow || null;
+      authModal.open = true;
+    }
+
+    /** MCP 条目点一下：能用的直接勾，差认证的当场认证、通过后由回调补勾 */
+    function pickMcp(item: api.HarnessOptionItem) {
+      const key = String(item.id);
+      if (!mcpNeedsAuth(item)) {
+        togglePick({ key, name: item.name, source: 'mcp' });
+        return;
+      }
+      startMcpAuth(Number(item.id), item.name, {
+        key,
+        name: item.name,
+        target: 'picker',
+      });
+    }
+
+    /**
+     * 认证状态变了（认证成功或主动断开）：先重拉候选，再把刚才没挂上的补上。
+     *
+     * authorized 只能问后端——token 是它存、到期也是它判，前端自己记一份必然对不上；
+     * 重拉顺带把同一列里其它连接的过期状态也刷正确。
+     */
+    async function onMcpAuthSuccess(payload: {
+      expiresAt?: null | number;
+      mcpId: number;
+      revoked?: boolean;
+    }) {
+      const want = pendingMount;
+      pendingMount = null;
+      await loadOptions('mcp');
+      // 断开认证不算“认证成功”；而从时间线提醒点进来的（want 为空）本来就已经
+      // 挂着这条连接，认证完只欠重新问一句，不说这句用户会以为它自己会好
+      if (payload.revoked) return;
+      if (!want) {
+        message.info('认证已完成，重新提问即可用上该连接的工具');
+        return;
+      }
+      const list =
+        want.target === 'command' ? commandSelectedMounts : pickerSelected;
+      if (!list.value.some((i) => i.source === 'mcp' && i.key === want.key)) {
+        list.value.push({ key: want.key, name: want.name, source: 'mcp' });
+      }
+      // 从命令面板里点开的：认证完回到面板接着选，别让焦点落在背后看不见的地方
+      if (want.target === 'command' && commandOpen.value) focusCommandSearch();
+    }
+
     // 智能体选择（四类编排配置：单/团队/目标/SOP，use 口径，只能选一个）
     const orchAgent = ref<api.HarnessOrchAgent | null>(null);
     const agentPickerVisible = ref(false);
@@ -553,9 +655,13 @@ export default defineComponent({
     type CommandSource = 'agent' | MountedItem['source'];
     interface CommandResource {
       agent?: api.HarnessOrchAgent;
+      /** 认证徽章文案（未认证/登录已过期；空串不显示，只 mcp 口可能有） */
+      authLabel?: string;
       description?: null | string;
       key: string;
       mount?: MountedItem;
+      /** 还差本人认证（为真时点它先弹认证框，不直接勾上挂不了的连接） */
+      needsAuth?: boolean;
       name: string;
       source: CommandSource;
     }
@@ -604,6 +710,9 @@ export default defineComponent({
           name: item.name,
           description: item.description,
           source,
+          // 只有 mcp 口带认证字段，其余三类恒为假，不往模板里漏徽章
+          needsAuth: source === 'mcp' && mcpNeedsAuth(item),
+          authLabel: source === 'mcp' ? mcpAuthLabel(item) : '',
           mount: { key: String(item.id), name: item.name, source },
         })),
       });
@@ -686,7 +795,9 @@ export default defineComponent({
       commandSelectedMounts.value = mountedItems.value.map((item) => ({
         ...item,
       }));
-      commandAgentKey.value = orchAgent.value ? agentKeyOf(orchAgent.value) : '';
+      commandAgentKey.value = orchAgent.value
+        ? agentKeyOf(orchAgent.value)
+        : '';
       commandCategoryIndex.value = 0;
       commandItemIndex.value = 0;
       commandQuery.value = '';
@@ -754,7 +865,7 @@ export default defineComponent({
       );
     }
 
-    function toggleCommandItem(item: CommandResource) {
+    function toggleCommandItem(item: CommandResource): 'auth' | void {
       if (item.agent) {
         commandAgentKey.value =
           commandAgentKey.value === item.key ? '' : item.key;
@@ -765,6 +876,16 @@ export default defineComponent({
         (mounted) =>
           mounted.source === item.mount?.source && mounted.key === item.key,
       );
+      // 差认证的 MCP 勾上去也跑不了（后端会把它列进 mcpAuthPending、本轮根本没这个
+      // 工具），所以先就地认证，认证通过由 onMcpAuthSuccess 接着把勾补上
+      if (item.mount.source === 'mcp' && item.needsAuth) {
+        startMcpAuth(Number(item.key), item.name, {
+          key: item.key,
+          name: item.name,
+          target: 'command',
+        });
+        return 'auth';
+      }
       if (index === -1) commandSelectedMounts.value.push({ ...item.mount });
       else commandSelectedMounts.value.splice(index, 1);
     }
@@ -772,8 +893,8 @@ export default defineComponent({
     /** 鼠标点条目：高亮行跟着移过去再勾选，与键盘是同一套焦点语义 */
     function pickCommandItem(itemIndex: number, item: CommandResource) {
       commandItemIndex.value = itemIndex;
-      toggleCommandItem(item);
-      focusCommandSearch();
+      // 弹出认证框时不能把焦点抢回面板：该打字的已经是弹窗里的输入框
+      if (toggleCommandItem(item) !== 'auth') focusCommandSearch();
     }
 
     /** 高亮行跟着滚，不然搜出几十条时键盘选到视区外看不见 */
@@ -1034,15 +1155,41 @@ export default defineComponent({
       try {
         const res = await api.HarnessOptions(kind);
         const items = res.items || [];
-        if (kind === 'skill') skillOptions.value = items;
-        else if (kind === 'mcp') mcpOptions.value = items;
-        else if (kind === 'tool') toolOptions.value = items;
-        else kbOptions.value = items;
+        switch (kind) {
+          case 'mcp': {
+            mcpOptions.value = items;
+            break;
+          }
+          case 'skill': {
+            skillOptions.value = items;
+            break;
+          }
+          case 'tool': {
+            toolOptions.value = items;
+            break;
+          }
+          default: {
+            kbOptions.value = items;
+          }
+        }
       } catch {
-        if (kind === 'skill') skillOptions.value = [];
-        else if (kind === 'mcp') mcpOptions.value = [];
-        else if (kind === 'tool') toolOptions.value = [];
-        else kbOptions.value = [];
+        switch (kind) {
+          case 'mcp': {
+            mcpOptions.value = [];
+            break;
+          }
+          case 'skill': {
+            skillOptions.value = [];
+            break;
+          }
+          case 'tool': {
+            toolOptions.value = [];
+            break;
+          }
+          default: {
+            kbOptions.value = [];
+          }
+        }
       }
     }
 
@@ -1209,8 +1356,7 @@ export default defineComponent({
         loadedSessions.add(sid);
         // 记住该会话最近一轮的模型/挂载，切回来时回显 composer（不重拉库）
         const last =
-          [...rows].reverse().find((r) => r.role === 'ASSISTANT') ||
-          rows.at(-1);
+          rows.toReversed().find((r) => r.role === 'ASSISTANT') || rows.at(-1);
         if (last) {
           composerMeta.set(sid, { modelId: last.modelId, mounts: last.mounts });
         }
@@ -1249,7 +1395,7 @@ export default defineComponent({
       try {
         await api.HarnessSessionDelete(id);
         // 关掉该会话所有在跑的流并清缓冲（不关后台流会继续占连接）
-        for (const [turnId, st] of [...turnStreams]) {
+        for (const [turnId, st] of turnStreams) {
           if (st.sessionId === id) closeTurnStream(turnId);
         }
         delete sessionStore[id];
@@ -1482,7 +1628,7 @@ export default defineComponent({
         role: 'user',
         content: displayText,
         attachments:
-          attachments && attachments.length ? attachments : undefined,
+          attachments && attachments.length > 0 ? attachments : undefined,
       });
       sending.value = true;
       if (sid === sessionId.value) scrollToBottom();
@@ -1493,14 +1639,10 @@ export default defineComponent({
           modelId: snapshot ? snapshot.modelId : modelId.value || undefined,
           mounts: snapshot?.mounts || currentMounts(),
           // 排队消息使用入队时的编排快照，不被之后的 composer 修改覆盖。
-          orchMode: snapshot
-            ? snapshot.orchAgent?.mode
-            : orchAgent.value?.mode,
-          orchConfigId: snapshot
-            ? snapshot.orchAgent?.id
-            : orchAgent.value?.id,
+          orchMode: snapshot ? snapshot.orchAgent?.mode : orchAgent.value?.mode,
+          orchConfigId: snapshot ? snapshot.orchAgent?.id : orchAgent.value?.id,
           attachments:
-            attachments && attachments.length ? attachments : undefined,
+            attachments && attachments.length > 0 ? attachments : undefined,
         });
         void loadSessions(); // 刷新侧栏排序（updateTime 刚变过），不重选当前会话
         subscribeTurn(sid, res.turnId);
@@ -1528,11 +1670,11 @@ export default defineComponent({
     ) {
       const draft = msg.answers || {};
       const cur = draft[q.question] || { selected: [], other: '' };
-      cur.selected = q.multiSelect
-        ? cur.selected.includes(label)
-          ? cur.selected.filter((x) => x !== label)
-          : [...cur.selected, label]
-        : [label];
+      // 先算多选那一路的目标值再赋值：嵌套三元叠括号会被 prettier 和 unicorn 互相拉扯
+      const toggled = cur.selected.includes(label)
+        ? cur.selected.filter((x) => x !== label)
+        : [...cur.selected, label];
+      cur.selected = q.multiSelect ? toggled : [label];
       draft[q.question] = cur;
       msg.answers = draft;
     }
@@ -1725,6 +1867,27 @@ export default defineComponent({
       });
     }
 
+    /**
+     * 只差认证的 MCP 连接（turn.mcp_auth）：时间线上给一行可点「去认证」的提醒。
+     *
+     * 同一轮可能多次挂载（编排里几个成员挂同一条未认证连接），合并成一行而不刷出
+     * 一串重复提醒；这帧与 nudge 同为只活不落地，刷新后靠 picker 上的徽章自己重画。
+     */
+    function pushMcpAuth(msg: ChatMsg, frame: api.HarnessFrame) {
+      const list = (frame.mcps || []).filter((m) => Number(m.id) > 0);
+      if (list.length === 0) return;
+      if (!msg.segments) msg.segments = [];
+      const hit = msg.segments.find((s) => s.kind === 'mcp-auth');
+      if (hit && hit.kind === 'mcp-auth') {
+        const known = new Set(hit.mcps.map((m) => Number(m.id)));
+        for (const m of list) {
+          if (!known.has(Number(m.id))) hit.mcps.push(m);
+        }
+        return;
+      }
+      msg.segments.push({ kind: 'mcp-auth', id: nextSegId(), mcps: list });
+    }
+
     /** 由落库字段合成时间线（历史行近似时序：思考 → 各工具 → 正文） */
     function legacyToSegments(row: api.HarnessMessage): Segment[] {
       const segs: Segment[] = [];
@@ -1770,7 +1933,7 @@ export default defineComponent({
 
       const es = new EventSource(api.HarnessSubscribeUrl(turnId));
       turnStreams.set(turnId, { es, sessionId: sid });
-      es.onmessage = (ev: MessageEvent) => {
+      es.addEventListener('message', (ev: MessageEvent) => {
         let frame: api.HarnessFrame;
         try {
           frame = JSON.parse(ev.data);
@@ -1788,8 +1951,8 @@ export default defineComponent({
         }
         // 只有正在看这个会话才跟滚动，后台会话流只更新缓冲不打扰当前视图
         if (sid === sessionId.value) scrollToBottom();
-      };
-      es.onerror = () => {
+      });
+      es.addEventListener('error', () => {
         // 终态帧先到时已 closeTurnStream，这里只会因异常断流触发：
         // 关连接防 EventSource 自动重连（重连会重复回放已收帧），结果以刷新后历史为准
         if (target.running) {
@@ -1800,7 +1963,7 @@ export default defineComponent({
         target.stopping = false;
         closeTurnStream(turnId);
         scheduleQuestionQueue(sid);
-      };
+      });
       scrollToBottom();
     }
 
@@ -1834,10 +1997,6 @@ export default defineComponent({
           appendThinking(target, frame.content || '');
           break;
         }
-        case 'tool.started': {
-          startTool(target, frame.tool || '', frame.toolCallId);
-          break;
-        }
         case 'tool.completed': {
           finishTool(
             target,
@@ -1853,9 +2012,13 @@ export default defineComponent({
           finishToolResult(target, frame);
           break;
         }
+        case 'tool.started': {
+          startTool(target, frame.tool || '', frame.toolCallId);
+          break;
+        }
         case 'turn.artifacts': {
           // 本会话该轮首个 artifacts 到达且正在看这个会话：展开工作区、自动预览首个
-          //（后续累积帧只更卡片、不抢占用户手动切到的预览）
+          // （后续累积帧只更卡片、不抢占用户手动切到的预览）
           const list = frame.artifacts || [];
           const had = (target.artifacts || []).length > 0;
           target.artifacts = list;
@@ -1871,6 +2034,13 @@ export default defineComponent({
           // 不再用整段 content 覆盖（会打乱与工具/思考交错的时序）
           settleThinking(target);
           target.running = false;
+          closeTurnStream(turnId);
+          break;
+        }
+        case 'turn.failed': {
+          settleThinking(target);
+          target.running = false;
+          target.error = frame.error || '执行失败';
           closeTurnStream(turnId);
           break;
         }
@@ -1894,11 +2064,10 @@ export default defineComponent({
           closeTurnStream(turnId);
           break;
         }
-        case 'turn.failed': {
-          settleThinking(target);
-          target.running = false;
-          target.error = frame.error || '执行失败';
-          closeTurnStream(turnId);
+        case 'turn.mcp_auth': {
+          // 本轮有 MCP 连接只差本人认证、工具根本没挂上：直接摆一个认证入口，
+          // 比等模型在正文里提醒用户“请去认证”可靠（模型可能干脆略过）
+          pushMcpAuth(target, frame);
           break;
         }
         case 'turn.nudge': {
@@ -1912,8 +2081,9 @@ export default defineComponent({
           if (frame.summary) target.usage = frame.summary;
           break;
         }
-        default:
-          break; // turn.started 不渲染（气泡已建）
+        default: {
+          break;
+        } // turn.started 不渲染（气泡已建）
       }
       // AskUser 正在等用户作答时暂停队列，其余终态按当前顺序自动发下一条。
       if (
@@ -1938,8 +2108,8 @@ export default defineComponent({
 
     /** 关所有在跑的流（离开页面用：组件卸载后回调再写各会话缓冲已无意义） */
     function closeAllStreams() {
-      for (const turnId of [...turnStreams.keys()]) closeTurnStream(turnId);
-      for (const turnId of [...stopGuards.keys()]) clearStopGuard(turnId);
+      for (const turnId of turnStreams.keys()) closeTurnStream(turnId);
+      for (const turnId of stopGuards.keys()) clearStopGuard(turnId);
     }
 
     /**
@@ -2045,7 +2215,8 @@ export default defineComponent({
       agentPickKey.value = orchAgent.value ? agentKeyOf(orchAgent.value) : '';
       try {
         // 每次打开都刷新：use 授权可能刚被授予/收回，缓存的旧口径会误导选择
-        agentOptions.value = (await api.HarnessOrchAgents()).items || [];
+        const res = await api.HarnessOrchAgents();
+        agentOptions.value = res.items || [];
       } catch {
         agentOptions.value = [];
       } finally {
@@ -2106,6 +2277,11 @@ export default defineComponent({
     const atWorkspaceRoot = computed(
       () => currentPath.value === WORKSPACE_ROOT,
     );
+
+    /** 面包屑「工作区」那一段：回根目录（包一层免得模板里直拼常量，行宽与语义都更干净）*/
+    function goWorkspaceRoot() {
+      loadSandboxFiles(WORKSPACE_ROOT);
+    }
 
     function goBack() {
       if (atWorkspaceRoot.value) return;
@@ -2434,6 +2610,12 @@ export default defineComponent({
       pickerSelected,
       togglePick,
       confirmPicker,
+      // MCP 现场认证
+      authModal,
+      mcpAuthLabel,
+      pickMcp,
+      startMcpAuth,
+      onMcpAuthSuccess,
       // 智能体 picker
       orchAgent,
       agentPickerVisible,
@@ -2465,7 +2647,7 @@ export default defineComponent({
       downloadByPath,
       subSegments,
       atWorkspaceRoot,
-      WORKSPACE_ROOT,
+      goWorkspaceRoot,
       sandboxCollapsed,
       toggleSandbox,
       // 多文件上传 + 对话框附件
@@ -2629,6 +2811,39 @@ export default defineComponent({
                 </pre>
               </details>
 
+              <!-- 只差认证的 MCP 连接：当场给认证入口，不让人回管理页找 -->
+              <div
+                v-else-if="seg.kind === 'mcp-auth'"
+                class="hermes-seg hermes-mcp-auth"
+              >
+                <div class="hermes-mcp-auth-title">
+                  <SafetyCertificateOutlined />
+                  <span>有 MCP 连接还差你本人的认证，本轮没能用上它</span>
+                </div>
+                <div
+                  v-for="m in seg.mcps"
+                  :key="m.id"
+                  class="hermes-mcp-auth-row"
+                >
+                  <b>{{ m.name }}</b>
+                  <span>
+                    {{
+                      m.message ||
+                      (m.expired
+                        ? '登录态已过期，重新认证即可'
+                        : '尚未完成认证')
+                    }}
+                  </span>
+                  <a-button
+                    size="small"
+                    type="link"
+                    @click="startMcpAuth(m.id, m.name)"
+                  >
+                    {{ m.expired ? '重新认证' : '去认证' }}
+                  </a-button>
+                </div>
+              </div>
+
               <!-- 正文块：完整 markdown 渲染（标题/列表/表格/代码高亮，复用平台 MarkdownRenderer，内部已 sanitize） -->
               <MarkdownRenderer
                 v-else-if="seg.kind === 'text'"
@@ -2672,16 +2887,18 @@ export default defineComponent({
                     class="hermes-askuser-opt"
                     :class="{
                       checked:
-                        msg.answers?.[q.question]?.selected.includes(opt.label) ||
-                        false,
+                        msg.answers?.[q.question]?.selected.includes(
+                          opt.label,
+                        ) || false,
                     }"
                   >
                     <input
                       :type="q.multiSelect ? 'checkbox' : 'radio'"
                       :name="`ask-${idx}-${q.question}`"
                       :checked="
-                        msg.answers?.[q.question]?.selected.includes(opt.label) ||
-                        false
+                        msg.answers?.[q.question]?.selected.includes(
+                          opt.label,
+                        ) || false
                       "
                       @change="toggleAskOption(msg, q, opt.label)"
                     />
@@ -2801,7 +3018,11 @@ export default defineComponent({
             <strong>排队</strong>
             <span>{{ queuedQuestions.length }} 条消息排队中</span>
           </div>
-          <button type="button" class="hermes-queue-clear" @click="clearQueuedQuestions">
+          <button
+            type="button"
+            class="hermes-queue-clear"
+            @click="clearQueuedQuestions"
+          >
             清空
           </button>
         </header>
@@ -2827,7 +3048,10 @@ export default defineComponent({
             </button>
             <span class="hermes-queue-index">{{ index + 1 }}</span>
             <div class="hermes-queue-content">
-              <div v-if="editingQueueId === item.id" class="hermes-queue-editing">
+              <div
+                v-if="editingQueueId === item.id"
+                class="hermes-queue-editing"
+              >
                 <a-textarea
                   v-model:value="editingQueueText"
                   class="hermes-queue-edit"
@@ -2836,10 +3060,18 @@ export default defineComponent({
                   @keydown.enter.exact.prevent="saveQueueEdit(item)"
                   @keydown.esc.prevent="cancelQueueEdit"
                 />
-                <button type="button" aria-label="保存问题修改" @click="saveQueueEdit(item)">
+                <button
+                  type="button"
+                  aria-label="保存问题修改"
+                  @click="saveQueueEdit(item)"
+                >
                   <CheckOutlined />
                 </button>
-                <button type="button" aria-label="取消问题修改" @click="cancelQueueEdit">
+                <button
+                  type="button"
+                  aria-label="取消问题修改"
+                  @click="cancelQueueEdit"
+                >
                   <CloseOutlined />
                 </button>
               </div>
@@ -2857,7 +3089,11 @@ export default defineComponent({
               </template>
             </div>
             <div v-if="editingQueueId !== item.id" class="hermes-queue-actions">
-              <button type="button" :aria-label="`编辑第 ${index + 1} 条问题`" @click="startQueueEdit(item)">
+              <button
+                type="button"
+                :aria-label="`编辑第 ${index + 1} 条问题`"
+                @click="startQueueEdit(item)"
+              >
                 <EditOutlined />
               </button>
               <button
@@ -2968,6 +3204,9 @@ export default defineComponent({
                   class="hermes-command-item-icon"
                 />
                 <span class="hermes-command-item-name">{{ item.name }}</span>
+                <em v-if="item.authLabel" class="hermes-command-item-auth">
+                  {{ item.authLabel }}
+                </em>
                 <small v-if="item.description" class="hermes-command-item-desc">
                   {{ item.description }}
                 </small>
@@ -3074,7 +3313,9 @@ export default defineComponent({
                 <PaperClipOutlined /> 附件
               </button>
             </a-upload>
-            <span class="hermes-shortcut-hint"><kbd>/</kbd> 或 <kbd>@</kbd> 快速选择</span>
+            <span class="hermes-shortcut-hint">
+              <kbd>/</kbd> 或 <kbd>@</kbd> 快速选择
+            </span>
           </div>
           <div class="hermes-input-meta">
             <a-select
@@ -3091,13 +3332,17 @@ export default defineComponent({
             />
             <span v-if="stopping" class="hermes-stopping-label">正在收尾</span>
             <a-tooltip
-              :title="streaming ? '停止当前回复' : (sending ? '加入排队' : '发送')"
+              :title="
+                streaming ? '停止当前回复' : sending ? '加入排队' : '发送'
+              "
             >
               <a-button
                 :type="streaming ? 'default' : 'primary'"
                 class="hermes-send"
                 :class="{ 'is-stop': streaming }"
-                :aria-label="streaming ? '停止当前回复' : (sending ? '加入排队' : '发送')"
+                :aria-label="
+                  streaming ? '停止当前回复' : sending ? '加入排队' : '发送'
+                "
                 @click="streaming ? interruptTurn() : handleSend()"
               >
                 <template #icon>
@@ -3168,9 +3413,7 @@ export default defineComponent({
       <!-- 路径面包屑 -->
       <a-breadcrumb class="hermes-path">
         <a-breadcrumb-item>
-          <a class="hermes-path-item" @click="loadSandboxFiles(WORKSPACE_ROOT)"
-            >工作区</a
-          >
+          <a class="hermes-path-item" @click="goWorkspaceRoot">工作区</a>
         </a-breadcrumb-item>
         <a-breadcrumb-item v-for="seg in subSegments" :key="seg.path">
           <a class="hermes-path-item" @click="loadSandboxFiles(seg.path)">{{
@@ -3308,11 +3551,17 @@ export default defineComponent({
             :class="{
               active: pickerSelected.some((i) => i.key === String(t.id)),
             }"
-            @click="
-              togglePick({ key: String(t.id), name: t.name, source: 'mcp' })
+            :title="
+              mcpAuthLabel(t) ? '点击先完成连接认证，通过后自动勾上' : undefined
             "
+            @click="pickMcp(t)"
           >
-            <b>{{ t.name }}</b>
+            <b>
+              {{ t.name }}
+              <em v-if="mcpAuthLabel(t)" class="hermes-picker-auth">{{
+                mcpAuthLabel(t)
+              }}</em>
+            </b>
             <span>{{ t.type }} · {{ t.description || 'MCP 连接' }}</span>
           </div>
           <a-empty
@@ -3406,6 +3655,16 @@ export default defineComponent({
     <ExecutionTraceModal
       v-model:open="traceModal.open"
       :turn-id="traceModal.turnId"
+    />
+
+    <!-- MCP 现场连接认证（与管理页同一个组件）：seq 变化即重建，不带上一条的残留状态 -->
+    <McpAuthModal
+      v-if="authModal.id"
+      v-model:open="authModal.open"
+      :key="authModal.seq"
+      :mcp-id="authModal.id"
+      :mcp-name="authModal.name"
+      @success="onMcpAuthSuccess"
     />
   </div>
 </template>
@@ -3516,7 +3775,11 @@ export default defineComponent({
     padding: 16px 18px 14px;
     border-bottom: 1px solid var(--border-color, #f0f0f0);
     background:
-      radial-gradient(420px 120px at 0% 0%, rgb(99 102 241 / 14%), transparent 70%),
+      radial-gradient(
+        420px 120px at 0% 0%,
+        rgb(99 102 241 / 14%),
+        transparent 70%
+      ),
       var(--layout-header-bg-color, #fff);
 
     .hermes-logo {
@@ -4199,6 +4462,19 @@ export default defineComponent({
         white-space: nowrap;
       }
 
+      // 差认证的 MCP：点了是先认证而不是勾上，得在条目上说清为什么
+      .hermes-command-item-auth {
+        flex: none;
+        padding: 0 6px;
+        border: 1px solid #fed7aa;
+        border-radius: 999px;
+        background: #fff7ed;
+        color: #c2410c;
+        font-size: 11px;
+        font-style: normal;
+        line-height: 16px;
+      }
+
       .hermes-command-item-checked {
         flex-shrink: 0;
         font-size: 12px;
@@ -4651,8 +4927,12 @@ export default defineComponent({
   gap: 2px;
 
   b {
+    display: flex;
+    gap: 6px;
+    align-items: center;
     font-size: 13px;
   }
+
   span {
     font-size: 12px;
     color: var(--text-color-3, #8a9099);
@@ -4665,6 +4945,19 @@ export default defineComponent({
     border-color: var(--primary-color, #1677ff);
     background: rgba(22, 119, 255, 0.06);
   }
+}
+
+// 未认证徽章：橙色区别于“已选中”的蓝，它是“还差一步”而不是“选错了”
+.hermes-picker-auth {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid #fed7aa;
+  border-radius: 999px;
+  background: #fff7ed;
+  color: #c2410c;
+  font-size: 11px;
+  font-style: normal;
+  line-height: 16px;
 }
 
 // 智能体弹框：四类各一节，候选多时组内整体滚动，标题不参与滚动之外的布局挤压
@@ -4909,6 +5202,54 @@ export default defineComponent({
   // 闸门提醒：琥珀色区别于思考（蓝）/工具（紫），它是系统行为不是模型输出
   .hermes-nudge .hermes-seg-summary {
     color: #d97706;
+  }
+
+  // 只差认证的 MCP 连接：一条连接一行，行尾直接给认证按钮
+  .hermes-mcp-auth {
+    padding: 8px 10px;
+    border-color: #fed7aa;
+    background: #fffbf5;
+
+    .hermes-mcp-auth-title {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: #c2410c;
+    }
+
+    .hermes-mcp-auth-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 6px;
+      font-size: 12px;
+
+      b {
+        flex: none;
+        max-width: 34%;
+        overflow: hidden;
+        color: var(--text-color-1, #1f2329);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      span {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        color: var(--text-color-3, #8a9099);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .ant-btn {
+        flex: none;
+        padding: 0 2px;
+        font-size: 12px;
+      }
+    }
   }
 
   .hermes-seg-done {

@@ -1,11 +1,13 @@
 import ast
 import asyncio
 import base64
+import inspect
 import json
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sqlalchemy import delete, func, select, update
 
@@ -18,6 +20,8 @@ from common.common_permission.resource_guard import (
 )
 from common.common_utils.creator_util import attach_creator
 from service.service_workflow.models.agent_entity import McpServer
+from service.service_workflow.services import mcp_auth
+from service.service_workflow.services.mcp_auth import McpAuthError
 
 # MCP 连接测试超时（秒）：SDK initialize + 工具清单握手必须在此时限内完成
 _PROBE_TIMEOUT = 5.0
@@ -35,11 +39,19 @@ def _norm_type(type_) -> str:
     return str(type_ or TYPE_SSE).strip().upper().replace("-", "_")
 
 
+def _norm_auth_type(type_) -> str:
+    """认证方式归一（转发给 mcp_auth，本模块只关心「要不要注入」）。"""
+    return mcp_auth._norm_auth(type_)  # noqa: SLF001  内部工具，不另开一层公开名字
+
+
 # ==================== 连接模型：现场建连，用完即关 ====================
-# 不做进程内 ClientSession 缓存：缓存的会话底下是 async generator 流（SSE / Streamable HTTP）或子进程（STDIO），
-# 服务端回收或事件循环切换后就会变成一条已断的连接（报错表现为 "Connection closed"），
-# 且 API 进程与 arq worker 各持一份、多实例下根本无法共享。因此每次 list/call 都按配置
-# 现建一条连接，靠 SDK 上下文管理器在退出时逐层关闭，不留任何跨请求存活的对象。
+# 不做进程内 ClientSession 缓存：缓存的会话底下是 async generator 流（SSE / Streamable HTTP）
+# 或子进程（STDIO），服务端回收或事件循环切换后就会变成一条已断的连接（报错表现为
+# "Connection closed"），且 API 进程与 arq worker 各持一份、多实例下根本无法共享。因此每次
+# list/call 都按配置现建一条连接，靠 SDK 上下文管理器在退出时逐层关闭，不留任何跨请求存活的对象。
+#
+# 这个口径顺带解决了认证的时效问题：带 TTL 的 token 只在构造传输层那一刻取一次并注入，
+# 不存在「长连接持着过期 token 不放」的状态（过期校验见 mcp_auth.get_access_token）。
 
 
 class McpServerService:
@@ -72,7 +84,20 @@ class McpServerService:
             await decorate_actions(login_user, "mcp", items, session=session)
             # 创建人名字：MCP 页要能看出该找谁要授权（一次批量查，不按行数打查询）
             await attach_creator(items, session=session)
-            return {"total": total, "items": items}
+        # 认证状态按「看列表这个人」算一次批量：列表里就得能看出哪条还没扫码，
+        # 否则要点开弹窗才知道没认证；也不能把别人的状态当自己的显示
+        states = await mcp_auth.auth_states(rows, viewer_id)
+        for item in items:
+            st = states.get(item["id"])
+            if item["authType"] == mcp_auth.AUTH_NONE:
+                item["authorized"] = True
+            elif st:
+                item["authorized"] = st["authorized"]
+                item["authExpired"] = st["expired"]
+                item["authExpiresAt"] = st["expiresAt"]
+            else:
+                item["authorized"] = False
+        return {"total": total, "items": items}
 
     @staticmethod
     def _to_dict(row: McpServer, viewer_id: int = 0, viewer_admin: bool = False) -> dict:
@@ -80,6 +105,8 @@ class McpServerService:
 
         SSE url 属敏感连接地址：非创建人且非管理员时置空并标 urlHidden，
         前端据此隐藏值；后端 update 会忽略空的 url，避免非创建人回写时误清。
+        认证侧同口径：auth_secret 一个字节都不下发，auth_config 里的 clientSecret
+        由 public_config 剔成 hasClientSecret 布尔。
         """
         hidden = (not viewer_admin) and (row.created_by != viewer_id)
         return {
@@ -90,6 +117,11 @@ class McpServerService:
             "status": bool(row.status), "created_by": row.created_by,
             "create_time": row.create_time, "update_time": row.update_time,
             "description": row.description,
+            "authType": _norm_auth_type(row.auth_type),
+            "authScope": row.auth_scope or mcp_auth.SCOPE_SHARED,
+            "authConfig": mcp_auth.public_config(mcp_auth.soft_loads(row.auth_config)),
+            # 只回「配了没有」：连接级共享凭证的值属机密，列表页只需知道要不要提醒去认证
+            "authConfigured": bool(mcp_auth.soft_loads(row.auth_secret)),
         }
 
     @staticmethod
@@ -102,17 +134,33 @@ class McpServerService:
 
         只回 id/name/type/description：url、env 这些连接参数一个都不带，工具清单另走
         /mcp-server/{id}/tools（那里按 tools∪use 放行）。
+
+        authType 与本人是否已认证一并带出：深度探索页选连接时要能当场看出哪条
+        还需要扫码，不然要等到工具调用失败才发现（那时已经浪费了一轮对话）。
         """
         async with mysql_client.get_session() as session:
             stmt = select(McpServer).where(McpServer.status == 1)
             visible = build_visible_cond(login_user, "mcp", McpServer.id,
                                          McpServer.created_by, action=ACTION_USE)
-            if visible is not None:                stmt = stmt.where(visible)
+            if visible is not None:
+                stmt = stmt.where(visible)
             rows = (await session.execute(
                 stmt.order_by(McpServer.id.desc()))).scalars().all()
-        return [{
-            "id": r.id, "name": r.name, "type": r.type, "description": r.description,
-        } for r in rows]
+        user_id = int(login_user.get("user_id") or 0)
+        # 状态批量算（一次凭证查询）：下拉逐条查库会把 options 做成 N+1
+        states = await mcp_auth.auth_states(rows, user_id)
+        out: list = []
+        for r in rows:
+            item = {"id": r.id, "name": r.name, "type": r.type, "description": r.description,
+                    "authType": _norm_auth_type(r.auth_type)}
+            st = states.get(r.id)
+            if st:
+                item.update({"authorized": st["authorized"], "authExpired": st["expired"],
+                             "authExpiresAt": st["expiresAt"]})
+            elif item["authType"] != mcp_auth.AUTH_NONE:
+                item["authorized"] = False
+            out.append(item)
+        return out
 
     @staticmethod
     async def get_by_id(id_: int) -> Optional[McpServer]:
@@ -172,19 +220,48 @@ class McpServerService:
             raise ValueError(f"{type_label} 地址需以 http:// 或 https:// 开头")
         return url
 
+    @staticmethod
+    def _with_query(url: str, query: dict) -> str:
+        """凭证拼进 URL query（覆盖 workbuddy 的 urlTemplate="…?ak=${VAR}" 那类）。
+
+        自己拼而不依赖 httpx 的 params 参数：Streamable HTTP 的 SDK 封装在不同版本里
+        对 http_client 的用法不一样，把地址算成最终形态可以避开这层差异。同名 key
+        以凭证值为准（地址里已带 ak=占位值的场景就是这么来的）。
+        """
+        if not query:
+            return url
+        parts = urlparse(url)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        keep = [(k, v) for k, v in pairs if k not in query]
+        keep.extend((k, str(v)) for k, v in query.items())
+        return urlunparse(parts._replace(query=urlencode(keep)))
+
+    @staticmethod
+    def _http_client(headers: dict):
+        """带默认头的 httpx 客户端，供 SDK 支持 http_client 入参的版本用。
+
+        timeout 给的是 read：SSE 那一路长连接读等待得比这宽，但 streamable 的请求级
+        超时放这里合适；不读环境代理（trust_env=False）与本仓 common_httpx 同口径。
+        """
+        import httpx
+
+        return httpx.AsyncClient(headers=headers, timeout=httpx.Timeout(30.0, read=120.0),
+                                 follow_redirects=True, trust_env=False)
+
     @classmethod
     @asynccontextmanager
-    async def _streamable_http(cls, url: str):
+    async def _streamable_http(cls, url: str, headers: dict = None):
         """Streamable HTTP 传输层，出口统一成 (read, write) 两路。
 
         mcp SDK 两个大版本在这里必须抹平，否则 _session 的解包当场炸：
         - 函数名：1.x 叫 streamablehttp_client，2.x 改名 streamable_http_client；
-        - 元组长度：1.x yield (read, write, get_session_id)，2.x 只 yield (read, write)。
+        - 元组长度：1.x yield (read, write, get_session_id)，2.x 只 yield (read, write)；
+        - 鉴权头：2.x 的签名没有 headers 参数，得自己构造 http_client 传进去。
         只取前两路、丢掉 get_session_id：本模块每次现建连用完即关（见文件头口径），
         没有要复用的会话 id。
 
-        刻意不传 headers：2.x 的签名没有 headers 参数（要自定义头得自己构造 http_client
-        传进去），跨版本传参会挂。要带鉴权头的 server 请先走 SSE。
+        要带凭证的连接不再需要退回 SSE：按签名探测选 http_client / headers 两条注入路子，
+        两者都不支持时才明确报错（而不是静默发一条不带鉴权头的请求、把 401 丢给用户）。
         """
         try:
             from mcp.client.streamable_http import streamable_http_client as client
@@ -195,31 +272,40 @@ class McpServerService:
                 raise ValueError(
                     'mcp SDK 版本过低，不支持 Streamable HTTP，请执行 pip install -U "mcp>=1.8"'
                 ) from e
-        async with client(url) as streams:
+        kwargs: dict = {}
+        if headers:
+            names = set(inspect.signature(client).parameters)
+            if "http_client" in names:
+                kwargs["http_client"] = cls._http_client(headers)
+            elif "headers" in names:
+                kwargs["headers"] = headers
+            else:
+                raise ValueError(
+                    "当前 mcp SDK 的 Streamable HTTP 客户端无法注入请求头，"
+                    '请升级 pip install -U "mcp>=1.8"，或把该连接改走 SSE')
+        async with client(url, **kwargs) as streams:
             yield streams[0], streams[1]
 
     @classmethod
-    def _transports(cls, row: McpServer):
+    def _transports(cls, row: McpServer, user_id: int = 0):
         """按配置行返回传输层上下文管理器（此时尚未建连）。
-    
+
         row 为 McpServer ORM 行（get_by_id 结果或 test_params 构造的临时对象），
-        只读取 type/url/command/args/env 字段。
-        - SSE：mcp.client.sse.sse_client(url, headers)
-        - STREAMABLE_HTTP：mcp.client.streamable_http（版本差异见 _streamable_http）
+        读取 type/url/command/args/env 与 _make_transports 预算好的注入属性。
+        - SSE：mcp.client.sse.sse_client(url, headers)（凭证进请求头 + 可选 query）
+        - STREAMABLE_HTTP：mcp.client.streamable_http（注入路子见 _streamable_http）
         - STDIO：mcp.client.stdio.stdio_client(StdioServerParameters(command, args, env))
+
+        注：注入值不在这里算（取 token 要 await），只读 _make_transports 挂在 row
+        临时属性上的结果；绕过 _session 直接调本函数的调用方拿到的是无凭证连接。
         """
         try:
             from mcp.client.sse import sse_client
             from mcp.client.stdio import StdioServerParameters, stdio_client
         except ImportError as e:  # noqa: BLE001
             raise ValueError("mcp SDK 未安装，请执行 pip install mcp") from e
-    
+
         type_ = _norm_type(row.type)
-        if type_ == TYPE_SSE:
-            McpServerService._parse_json(row.env, "env")  # 仅校验 env 格式合法；沿用旧格式时静默
-            return sse_client(cls._http_url(row, "SSE"), headers={"Accept": "text/event-stream"})
-        if type_ in (TYPE_STREAMABLE_HTTP, "STREAMABLEHTTP"):
-            return cls._streamable_http(cls._http_url(row, "Streamable HTTP"))
         if type_ == TYPE_STDIO:
             command = row.command
             if not command:
@@ -228,17 +314,31 @@ class McpServerService:
             if cmd_args and not isinstance(cmd_args, list):
                 raise ValueError("STDIO 参数必须是 JSON 数组格式")
             env_dict = McpServerService._parse_json(row.env, "env") or None
+            # 子进程拿不到 HTTP 头，凭证按「字段名即环境变量名」注入（与 workbuddy
+            # 在 mcp.json 里写 env 的做法一致）
+            stdio_env = getattr(row, "_stdio_env", None) or {}
+            if stdio_env:
+                env_dict = {**(env_dict or {}), **stdio_env}
             params = StdioServerParameters(
                 command=command,
                 args=[str(a) for a in (cmd_args or [])],
                 env=env_dict,
             )
             return stdio_client(params)
+        headers = getattr(row, "_auth_headers", None) or {}
+        query = getattr(row, "_auth_query", None) or {}
+        if type_ == TYPE_SSE:
+            McpServerService._parse_json(row.env, "env")  # 仅校验 env 格式合法；沿用旧格式时静默
+            url = cls._with_query(cls._http_url(row, "SSE"), query)
+            return sse_client(url, headers={"Accept": "text/event-stream", **headers})
+        if type_ in (TYPE_STREAMABLE_HTTP, "STREAMABLEHTTP"):
+            url = cls._with_query(cls._http_url(row, "Streamable HTTP"), query)
+            return cls._streamable_http(url, headers)
         raise ValueError(f"不支持的连接类型: {row.type}（可选 {'/'.join(TRANSPORT_TYPES)}）")
 
     @classmethod
     @asynccontextmanager
-    async def _session(cls, row):
+    async def _session(cls, row, user_id: int = 0):
         """现场建一条已完成 initialize 的会话，退出时由 SDK 上下文逐层收尾。
 
         两层 with 的嵌套不能合并：ClientSession 一进场就要拿到读写流，退出顺序必须是
@@ -246,20 +346,49 @@ class McpServerService:
         """
         from mcp import ClientSession  # 延迟 import：未装 mcp 时不影响本模块 CRUD 接口
 
-        async with cls._transports(row) as (read, write):
+        async with cls._make_transports(row, user_id) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 yield session
 
+    @classmethod
+    @asynccontextmanager
+    async def _make_transports(cls, row: McpServer, user_id: int):
+        """先算完凭证注入（要查库），再把现成的 headers/query 交给 _transports。
+
+        _transports 是同步函数（sse_client/stdio_client 本身就是上下文管理器），而
+        取 token 要 await，所以注入分两段算：这里算 HTTP 头与 query、STDIO env，
+        挂到行的临时属性上供 _transports 读；自己包成异步上下文管理器，退出时
+        把传输层的关闭交给内层（_transports 的返回值）负责。
+
+        认证没配好时在这里就抛 McpAuthError：比让 SDK 拿 401 后抛一个看不出原因的
+        异常早一轮，报错文案能直接透到页面告诉用户「去认证」。
+        """
+        headers: dict = {}
+        query: dict = {}
+        stdio_env: dict = {}
+        if _norm_auth_type(getattr(row, "auth_type", None)) != mcp_auth.AUTH_NONE:
+            if _norm_type(row.type) == TYPE_STDIO:
+                stdio_env = await mcp_auth.build_stdio_env(row, user_id)
+            else:
+                headers, query = await mcp_auth.build_injection(row, user_id)
+        # 临时属性：row 可能是 test_params 现造的 ORM 对象，不落库、不跨请求存活
+        row._auth_headers = headers  # noqa: SLF001  仅本次建连内使用
+        row._auth_query = query  # noqa: SLF001
+        row._stdio_env = stdio_env  # noqa: SLF001
+        async with cls._transports(row, user_id) as streams:
+            yield streams[0], streams[1]
+
     # ==================== 工具清单 / 工具调用 ====================
 
     @staticmethod
-    async def list_tools(row, server_id: int = 0) -> list:
+    async def list_tools(row, server_id: int = 0, user_id: int = 0) -> list:
         """按配置行取工具清单（tools/list），返回可序列化 dict 列表。
 
         现场建连、取完即关，所以失败一次就是“这条连接现在不通”，不会拖到下次。
+        user_id 决定用哪一份凭证（USER 档认证是每人一份的）。
         """
-        async with McpServerService._session(row) as session:
+        async with McpServerService._session(row, user_id) as session:
             listed = await session.list_tools()
         items: list = []
         for t in (listed.tools or []):
@@ -274,10 +403,12 @@ class McpServerService:
         return items
 
     @staticmethod
-    async def batch_tools(server_ids: list) -> list:
+    async def batch_tools(server_ids: list, user_id: int = 0) -> list:
         """并发获取多个 MCP 服务器的真实工具清单（tools/list）。
 
         单个失败不影响其他服务器（该服务器记一条告警后降级为空）。
+        “未认证”也算单点失败：这里吞异常，由上层（harness 工具桥）从报错里取出
+        needs_auth 语义后再引导用户去认证。
         """
         if not server_ids:
             return []
@@ -287,7 +418,7 @@ class McpServerService:
             try:
                 row = await McpServerService.get_by_id(server_id)
                 McpServerService.ensure_usable(row)
-                results.extend(await McpServerService.list_tools(row, server_id))
+                results.extend(await McpServerService.list_tools(row, server_id, user_id))
             except Exception as e:  # noqa: BLE001
                 log.warning("mcp list_tools failed server={}: {}", server_id, e)
 
@@ -295,7 +426,8 @@ class McpServerService:
         return results
 
     @staticmethod
-    async def call_tool(mcp_id: int, tool_name: str, arguments: dict = None) -> dict:
+    async def call_tool(mcp_id: int, tool_name: str, arguments: dict = None,
+                        user_id: int = 0) -> dict:
         """调用 MCP 工具（tools/call）：每次现场建连，用完即关。
 
         不再做“失败后重连重试一次”：那是为缓存的旧连接打的洞，现建模式下首次失败就是真失败。
@@ -307,7 +439,7 @@ class McpServerService:
         # 停用的连接不得调用：这一道是兵家必争——【MCP工具】节点与 LLM 的 MCP 工具
         # 都走本方法，装配时启用、执行中途被停用的情况也能拦住
         McpServerService.ensure_usable(row)
-        async with McpServerService._session(row) as session:
+        async with McpServerService._session(row, user_id) as session:
             result = await session.call_tool(tool_name, arguments)
         return McpServerService._tool_result_to_dict(result)
 
@@ -343,23 +475,56 @@ class McpServerService:
     @staticmethod
     async def create(name: str, type_: str, url: str = None, command: str = None,
                      args: str = None, env: str = None, status: bool = True,
-                     created_by: int = 0, description: str = None) -> int:
+                     created_by: int = 0, description: str = None,
+                     auth_type: str = None, auth_config: dict = None,
+                     auth_secret: dict = None, auth_scope: str = None) -> int:
+        auth = McpServerService._validated_auth(
+            type_, auth_type, auth_config, auth_secret, auth_scope, url, command)
         async with mysql_client.get_session() as session:
             server = McpServer(name=name, type=type_, url=url, command=command,
                                args=args, env=env, status=1 if status else 0,
-                               created_by=created_by, description=description)
+                               created_by=created_by, description=description, **auth)
             session.add(server)
             await session.flush()
             new_id = server.id
             await session.commit()
-            log.info(f"McpServer created: {name} ({type_})")
+            log.info(f"McpServer created: {name} ({type_}) auth={auth.get('auth_type')}")
             return new_id
+
+    @staticmethod
+    def _validated_auth(type_: str, auth_type, auth_config: dict, auth_secret: dict,
+                        auth_scope: str, url: str = None, command: str = None) -> dict:
+        """认证声明校验 + 转列值（新增/更新共用）。
+
+        STDIO 只允许静态凭证：OAUTH/DEVICE 的回调靠浏览器跳转，子进程连不上回跳地址，
+        配了也永远认证不完（不如在保存时就拒掉）。
+        """
+        if auth_type is None:
+            return {}
+        # 能不能发现授权服务器只看「有没有 http 地址」：STDIO 只有 command 时无处发现
+        checked = mcp_auth.validate_auth_config(auth_type, auth_config or {},
+                                               auth_scope or mcp_auth.SCOPE_SHARED, bool(url))
+        if _norm_type(type_) == TYPE_STDIO and checked["authType"] in (mcp_auth.AUTH_OAUTH,
+                                                                      mcp_auth.AUTH_DEVICE):
+            raise ValueError("STDIO 连接不支持 OAuth/设备码认证（无浏览器回跳地址），"
+                             "请改用静态凭证")
+        # USER 档的值不进 auth_secret（它们进凭证表），此时 auth_secret 一律不写
+        keep_secret = checked["authScope"] == mcp_auth.SCOPE_SHARED and bool(auth_secret)
+        return {
+            "auth_type": checked["authType"],
+            "auth_config": mcp_auth.dump_json(checked["authConfig"]),
+            "auth_scope": checked["authScope"],
+            # 没传值 = 本次不改密钥（非创建人拿不到旧值、或表单里没这一块）
+            "auth_secret": mcp_auth.dump_json(auth_secret) if keep_secret else None,
+        }
 
     @staticmethod
     async def update(login_user: dict, id_: int, name: str = None, type_: str = None,
                      url: str = None, command: str = None, args: str = None, env: str = None,
-                     status: bool = None, description: str = None) -> bool:
-        await McpServerService.load_for_action(login_user, id_, ACTION_EDIT)
+                     status: bool = None, description: str = None,
+                     auth_type: str = None, auth_config: dict = None,
+                     auth_secret: dict = None, auth_scope: str = None) -> bool:
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_EDIT)
         async with mysql_client.get_session() as session:
             values: dict = {}
             if name is not None:
@@ -379,6 +544,21 @@ class McpServerService:
                 values["status"] = 1 if status else 0
             if description is not None:
                 values["description"] = description
+            if auth_type is not None:
+                # 地址/类型以本次提交为准、未提交时沿库里的旧值：校验发现能不能跑
+                final_type = type_ or row.type
+                final_url = url or row.url
+                auth = McpServerService._validated_auth(
+                    final_type, auth_type, auth_config, auth_secret, auth_scope, final_url,
+                    command if command is not None else row.command)
+                # auth_secret 为 None = 本次没改密钥（非创建人回写、或表单里没这一块）
+                if auth.get("auth_secret") is None:
+                    auth.pop("auth_secret", None)
+                values.update(auth)
+                # 认证方式变了→旧 token 全作废（换了授权服务器/换了凭证档），
+                # 不一起清掉会让下一次调用拿着不相干的旧 token 得 401，比「未认证」难查
+                if _norm_auth_type(row.auth_type) != auth.get("auth_type"):
+                    await mcp_auth.revoke_all(id_)
             if not values:
                 return True
             await session.execute(
@@ -394,7 +574,9 @@ class McpServerService:
             result = await session.execute(
                 delete(McpServer).where(McpServer.id == id_))
             await session.commit()
-            return result.rowcount > 0
+        # 连接没了就没人该再持有它的 token（不清会留下指向已删连接的僵尸凭证）
+        await mcp_auth.revoke_all(id_)
+        return result.rowcount > 0
 
     @staticmethod
     async def toggle_status(login_user: dict, id_: int, status: bool) -> bool:
@@ -407,55 +589,199 @@ class McpServerService:
             await session.commit()
             return result.rowcount > 0
 
+    # ==================== 连接认证（静态凭证 / OAuth 跳转 / 设备码） ====================
+    @staticmethod
+    async def auth_status(login_user: dict, id_: int) -> dict:
+        """一台连接对「当前用户」的认证状态（不含任何 token 原文）。"""
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        return await mcp_auth.auth_status(row, int(login_user.get("user_id") or 0))
+
+    @staticmethod
+    async def connect(login_user: dict, id_: int, redirect_uri: str = "") -> dict:
+        """起一次现场认证：按连接声明的认证方式分派，前端只认 mode 一个字段。
+
+        STATIC 不产生跳转：它的「认证」就是把字段值填进来（走 save_static_values），
+        这里回 missingFields/authConfig 让前端把表单搭起来，而不是让页面去猜。
+        """
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        user_id = int(login_user.get("user_id") or 0)
+        type_ = _norm_auth_type(row.auth_type)
+        if type_ == mcp_auth.AUTH_NONE:
+            return {"mode": "NONE", "authorized": True}
+        if type_ == mcp_auth.AUTH_STATIC:
+            status = await mcp_auth.auth_status(row, user_id)
+            return {"mode": "STATIC", **status}
+        if type_ == mcp_auth.AUTH_DEVICE:
+            return {"mode": "DEVICE", "authorized": False, **await mcp_auth.start_device(row, user_id)}
+        started = await mcp_auth.start_oauth(row, user_id, redirect_uri)
+        return {"mode": "OAUTH", "authorized": False, **started}
+
+    @staticmethod
+    async def poll_auth(login_user: dict, id_: int) -> dict:
+        """轮一次认证结果（设备码靠它推状态；OAuth 弹窗回不来时作为兜底）。"""
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        user_id = int(login_user.get("user_id") or 0)
+        if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_DEVICE:
+            return await mcp_auth.auth_status(row, user_id)
+        result = await mcp_auth.poll_device(row, user_id)
+        if result.get("authorized"):
+            # 拿到令牌了顺手回一份完整状态：前端少打一次请求，也不会出现
+            # 「poll 说成了、status 还说着陆」的时间窗
+            result.update(await mcp_auth.auth_status(row, user_id))
+        return result
+
+    @staticmethod
+    async def save_static_values(login_user: dict, id_: int, values: dict) -> dict:
+        """保存静态凭证的值（管理页填「连接级共享」，使用者填「我自己那份」）。
+
+        SHARED 档的值属于连接配置 → 卡 edit、整份写 auth_secret；USER 档谁用谁填
+        → 只卡 use、值进本人凭证行。必填项在存前校一遍：否则「存了一半」要等到
+        真正调用时才报「凭证没填完」，那时用户已经离开表单了。
+        """
+        row = await McpServerService.get_by_id(id_)
+        if row is None:
+            raise ValueError("MCP 连接不存在（已被删除？）")
+        if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_STATIC:
+            raise ValueError("该连接的认证方式不接受手工填写凭证值，请走连接认证")
+        clean = {str(k).strip(): str(v) for k, v in (values or {}).items()
+                 if str(k).strip() and v not in (None, "")}
+        missing = mcp_auth.missing_static_fields(mcp_auth.soft_loads(row.auth_config), clean)
+        if missing:
+            raise ValueError(f"凭证字段未填写：{'、'.join(missing)}")
+        user_id = int(login_user.get("user_id") or 0)
+        if (row.auth_scope or mcp_auth.SCOPE_SHARED) == mcp_auth.SCOPE_USER:
+            await ensure_action(login_user, "mcp", id_, ACTION_USE, owner_id=row.created_by)
+            await mcp_auth.save_user_values(row, user_id, clean)
+        else:
+            await ensure_action(login_user, "mcp", id_, ACTION_EDIT, owner_id=row.created_by)
+            async with mysql_client.get_session() as session:
+                await session.execute(update(McpServer).where(McpServer.id == id_)
+                                      .values(auth_secret=mcp_auth.dump_json(clean)))
+                await session.commit()
+        return {"authorized": True, "missingFields": [],
+                "authScope": row.auth_scope or mcp_auth.SCOPE_SHARED}
+
+    @staticmethod
+    async def revoke_auth(login_user: dict, id_: int) -> bool:
+        """断开认证：USER 档清本人凭证，SHARED 档连连接密钥一起清（那是 owner 的配置）。
+
+        只清库不试调 IdP 的 revoke_endpoint：MCP 授权规范没要求它存在，大上去
+        只会多一个看不出原因的失败，而本地凭证已经确定没了。
+        """
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        if _norm_auth_type(row.auth_type) == mcp_auth.AUTH_NONE:
+            raise ValueError("该连接未配置认证，无需断开")
+        await mcp_auth.revoke_all(id_, int(login_user.get("user_id") or 0))
+        if (row.auth_scope or mcp_auth.SCOPE_SHARED) != mcp_auth.SCOPE_USER:
+            await ensure_action(login_user, "mcp", id_, ACTION_EDIT, owner_id=row.created_by)
+            async with mysql_client.get_session() as session:
+                await session.execute(update(McpServer).where(McpServer.id == id_)
+                                      .values(auth_secret=None))
+                await session.commit()
+        return True
+
+    @staticmethod
+    async def discover_auth(url: str, auth_type: str, auth_config: dict) -> dict:
+        """探一次授权服务器端点（编辑表单里的「发现端点」，不建连也不动态注册 client）。
+
+        动态注册会在 IdP 那边留下一条 client 记录，不该在用户只是填表时就发生。
+        """
+        return await mcp_auth.discover(url or "", auth_config or {},
+                                       need_device=_norm_auth_type(auth_type) == mcp_auth.AUTH_DEVICE)
+
+    @staticmethod
+    async def complete_oauth(state: str, code: str) -> dict:
+        """授权回跳换 token（浏览器触发，无登录态）：归属人全从 state 里取。
+
+        单独开一个入口是为了让回调路由不依赖 login_user：拿不到登录态的跳转发
+        成「查权限」必定失败，而安全前提本来就是 state 一次性 + 短 TTL。
+        """
+        return await mcp_auth.complete_oauth(state, code)
+
     # ==================== 连通性测试 ====================
     @staticmethod
     async def test_by_id(login_user: dict, id_: int) -> dict:
-        """按配置 ID 测试连接（会真外连，卡 test）；停用状态下也得让人能排查，所以不走 ensure_usable。"""
+        """按配置 ID 测试连接（会真外连，卡 test）；停用状态下也得让人能排查，所以不走 ensure_usable。
+
+        直接拿库里那行（含认证列）建连，而不是把字段拆出来重拼一遍参数：拆拼会把
+        「保存的形状」与「表单的形状」弄成两套口径，而能用的凭证只有库里那份是真的。
+        """
         row = await McpServerService.load_for_action(login_user, id_, ACTION_TEST)
-        return await McpServerService.test_params(
-            name=row.name, type_=row.type, url=row.url, command=row.command,
-            args=row.args, env=row.env)
+        return await McpServerService._probe(row, int(login_user.get("user_id") or 0))
 
     @staticmethod
     async def test_params(name: str = None, type_: str = 'SSE', url: str = None,
-                          command: str = None, args: str = None, env: str = None) -> dict:
+                          command: str = None, args: str = None, env: str = None,
+                          auth_type: str = None, auth_config: dict = None,
+                          auth_values: dict = None, auth_scope: str = None) -> dict:
         """
         按参数测试连接（添加/编辑表单"测试"按钮使用，无需保存即可验证）：
         官方 SDK 真实握手——SSE/Streamable HTTP/STDIO 都完成 initialize + tools/list，
         toolCount 返回真实工具数（_PROBE_TIMEOUT=5s 内未完成视为失败）。
+
+        认证口径：静态凭证把表单里现填的值当作本次探测的连接级凭证注入（不落库）——
+        USER 档在保存前无处存「本人那份」，不当场用就会报「值填了却测不通」的假故障。
+        OAuth/设备码本轮拒测：它们的 token 只有保存后走完一次跳转才存在，没保存时
+        无论怎么探测都只能回 401，不如直接说清「请先保存并完成认证」。
+        """
+        t = _norm_type(type_)
+        if t not in TRANSPORT_TYPES:
+            return {"success": False, "serverName": name or "MCP Server", "toolCount": 0,
+                    "responseTime": 0, "errorMessage":
+                    f"不支持的连接类型: {type_}（可选 {'/'.join(TRANSPORT_TYPES)}）"}
+        auth = McpServerService._validated_auth(t, auth_type, auth_config or {},
+                                               auth_values, auth_scope, url, command)
+        real_type = auth.get("auth_type", mcp_auth.AUTH_NONE)
+        if real_type in (mcp_auth.AUTH_OAUTH, mcp_auth.AUTH_DEVICE):
+            return {"success": False, "serverName": name or "MCP Server", "toolCount": 0,
+                    "responseTime": 0, "authRequired": True, "authCode": "MCP_AUTH_REQUIRED",
+                    "errorMessage": f"{real_type} 认证需先保存连接并完成登录认证，再回来测试"
+                                    "（令牌按用户存在凭证库里，表单未保存时无从取得）"}
+        if real_type == mcp_auth.AUTH_STATIC and auth_values:
+            auth["auth_secret"] = mcp_auth.dump_json(auth_values)
+        # 临时对象：_transports 只读连接字段，不会落库
+        row = McpServer(name=name or "MCP Server", type=t, url=url, command=command,
+                       args=args, env=env, **auth)
+        return await McpServerService._probe(row)
+
+    @staticmethod
+    async def _probe(row: McpServer, user_id: int = 0) -> dict:
+        """真握手一次（initialize + tools/list）：测试连接的两个入口共用同一判定。
+
+        user_id 决定用哪一份凭证，所以「测得通」与「他调用时测得通」是同一口径；
+        McpAuthError 单独回一道：未认证/已过期是用户自己能解的（authRequired=True，
+        前端据此弹现场认证），与「地址填错了」(要 owner 改配置) 必须区别呈现。
         """
         start = time.perf_counter()
-        try:
-            t = _norm_type(type_)
-            if t not in TRANSPORT_TYPES:
-                raise ValueError(
-                    f"不支持的连接类型: {type_}（可选 {'/'.join(TRANSPORT_TYPES)}）")
-            # 临时对象：_transports 只读连接字段，不会落库
-            row = McpServer(name=name or "MCP Server", type=t, url=url,
-                            command=command, args=args, env=env)
+        server_name = row.name or "MCP Server"
 
+        def _cost() -> int:
+            return int((time.perf_counter() - start) * 1000)
+
+        try:
             async def _handshake() -> int:
-                async with McpServerService._session(row) as session:
+                async with McpServerService._session(row, user_id) as session:
                     listed = await session.list_tools()
                     return len(listed.tools or [])
 
             tool_count = await asyncio.wait_for(_handshake(), timeout=_PROBE_TIMEOUT)
-            cost_ms = int((time.perf_counter() - start) * 1000)
-            return {"success": True, "serverName": name or "MCP Server",
-                    "toolCount": tool_count, "responseTime": cost_ms,
+            return {"success": True, "serverName": server_name,
+                    "toolCount": tool_count, "responseTime": _cost(),
                     "errorMessage": f"连接正常，发现 {tool_count} 个工具"}
         except asyncio.TimeoutError:
-            cost_ms = int((time.perf_counter() - start) * 1000)
-            log.warning("McpServer test timeout: type={} name={}", type_, name)
-            return {"success": False, "serverName": name or "MCP Server",
-                    "toolCount": 0, "responseTime": cost_ms,
+            log.warning("McpServer test timeout: type={} name={}", row.type, row.name)
+            return {"success": False, "serverName": server_name, "toolCount": 0,
+                    "responseTime": _cost(),
                     "errorMessage": f"连接超时（{_PROBE_TIMEOUT}s）：服务器未在时限内完成握手"}
+        except McpAuthError as e:
+            log.warning("McpServer test auth blocked: {}", str(e))
+            return {"success": False, "serverName": server_name, "toolCount": 0,
+                    "responseTime": _cost(), "errorMessage": str(e),
+                    "authRequired": bool(e.needs_auth), "authCode": e.code}
         except Exception as e:  # noqa: BLE001
-            cost_ms = int((time.perf_counter() - start) * 1000)
             log.warning("McpServer test failed: {}", str(e))
-            return {"success": False, "serverName": name or "MCP Server",
-                    "toolCount": 0, "responseTime": cost_ms,
-                    "errorMessage": str(e) or "连接失败"}
+            return {"success": False, "serverName": server_name, "toolCount": 0,
+                    "responseTime": _cost(), "errorMessage": str(e) or "连接失败"}
 
     @staticmethod
     def _parse_json(value: str, field: str):

@@ -671,14 +671,18 @@ class LLMNodeExecutor(BaseNodeExecutor):
             meta={"ref_id": tool_id, "tool": tool})
 
     async def _assemble_tool_mcp(self, specs: dict, server_id: int) -> None:
-        """MCP 插入的粒度是「连接」：运行时向该连接 tools/list 取全部工具。"""
+        """MCP 插入的粒度是「连接」：运行时向该连接 tools/list 取全部工具。
+
+        tools/list 也是一次真实连接，所以同样要带凭证：USER 档认证下换个发起人就是
+        另一份 token，不传 user_id 会拿不到本人的那份而整条连接装配失败。
+        """
         from service.service_workflow.services.mcp_service import McpServerService
 
         row = await McpServerService.get_by_id(server_id)
         # 不存在的与已停用的在这里就拦掉（与 ToolService.load_for_node 同一口径）：
         # 装配失败只记一条 toolErrors，其余工具照常可用，比等模型真调用时才报错早一轮
         McpServerService.ensure_usable(row)
-        items = await McpServerService.list_tools(row, server_id)
+        items = await McpServerService.list_tools(row, server_id, self.auth_user_id)
         if not items:
             raise ValueError("该 MCP 连接没有提供工具")
         for item in items:
@@ -928,7 +932,7 @@ class LLMNodeExecutor(BaseNodeExecutor):
         if kind == TOOL_KIND_MCP:
             from service.service_workflow.services.mcp_service import McpServerService
             result = await McpServerService.call_tool(
-                int(spec["server_id"]), str(spec["name"]), args or {})
+                int(spec["server_id"]), str(spec["name"]), args or {}, self.auth_user_id)
             if result.get("isError"):
                 raise ValueError(f"MCP 工具 {spec['name']} 调用失败: "
                                  f"{result.get('content') or '未知错误'}")

@@ -66,6 +66,10 @@ EVT_TURN_ARTIFACTS = "turn.artifacts"
 # tb_harness_message 也不进 _replay_finished_turn——刷新后看到的是被推之后真的
 # 多干出来的那些工具行，而不是提醒本身。
 EVT_TURN_NUDGE = "turn.nudge"
+# 本轮挂载的 MCP 连接只差认证那一档（USER 档未扫码/已过期）：页面据此弹现场认证。
+# payload {"mcps": [{id,name,authType,expired,message}]}。与 turn.nudge 同为只活不落地
+# 的提醒帧：它说的是本轮的一个待办，不是本轮产出，刷新后不该再造出一条历史提醒
+EVT_TURN_MCP_AUTH = "turn.mcp_auth"
 EVT_TURN_COMPLETED = "turn.completed"
 EVT_TURN_FAILED = "turn.failed"
 EVT_TURN_INTERRUPTED = "turn.interrupted"

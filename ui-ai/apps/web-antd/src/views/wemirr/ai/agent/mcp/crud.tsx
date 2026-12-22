@@ -10,19 +10,50 @@ import { h } from 'vue';
 
 import { useAccess } from '@vben/access';
 
-import { ApiOutlined, ToolOutlined } from '@ant-design/icons-vue';
+import {
+  ApiOutlined,
+  SafetyCertificateOutlined,
+  ToolOutlined,
+} from '@ant-design/icons-vue';
 import { compute, dict } from '@fast-crud/fast-crud';
-import { message, Modal } from 'ant-design-vue';
+import { message, Modal, Tag } from 'ant-design-vue';
 
 import { aclRowButton } from '#/plugin/fast-crud/acl-row';
 import { hiddenIdColumn, statusDict } from '#/plugin/fast-crud/shared';
 
 import * as api from './api';
 
+/** 认证方式的字典（与后端 mcp_auth.AUTH_* 一一对应） */
+const AUTH_TYPES = [
+  { color: 'default', label: '无需认证', value: 'NONE' },
+  { color: 'blue', label: '静态凭证', value: 'STATIC' },
+  { color: 'purple', label: 'OAuth 跳转', value: 'OAUTH' },
+  { color: 'orange', label: '设备码授权', value: 'DEVICE' },
+];
+
+/** 声明了认证方式才需要填认证那一块（NONE 时整块收起，比灰着好读） */
+const authDeclared = compute(
+  ({ form }: any) => !!form?.authType && form.authType !== 'NONE',
+) as unknown as boolean;
+
+/** 认证配置里的 JSON 文本域就地校验：错到提交才报会被当成“保存失败”，看不出哪一行 */
+function jsonRule(label: string) {
+  return {
+    trigger: 'blur',
+    async validator(_rule: any, value: any) {
+      try {
+        api.parseAuthJson(value, label);
+      } catch (error: any) {
+        throw new Error(error?.message || `${label}格式不对`);
+      }
+    },
+  };
+}
+
 export default function createCrudOptions(
   props: CreateCrudOptionsProps,
 ): CreateCrudOptionsRet {
-  const { openGrantModal, openToolsModal } = props.context || {};
+  const { openAuthModal, openGrantModal, openToolsModal } = props.context || {};
   // 操作按钮两层 AND：功能权限管这类事让不让你做，行上的 actions 管这一条你能不能做
   const { hasPermission } = useAccess();
 
@@ -41,6 +72,15 @@ export default function createCrudOptions(
           ]),
           title: '连接测试成功',
         });
+      } else if (result.authRequired) {
+        // 未认证/已过期是用户自己能解的事：给一个「去认证」比只回一串红字有用
+        Modal.confirm({
+          cancelText: '知道了',
+          content: result.errorMessage || '该连接需要先完成认证',
+          okText: '去认证',
+          onOk: () => openAuthModal?.(row),
+          title: '连接需要认证',
+        });
       } else {
         Modal.error({
           content: h('div', [
@@ -55,6 +95,65 @@ export default function createCrudOptions(
       Modal.error({
         content: error.message || '未知错误',
         title: '连接测试失败',
+      });
+    }
+  }
+
+  /**
+   * 探一次授权服务器（OAUTH/DEVICE 表单专用）：把 .well-known 的端点摊进 authConfig。
+   *
+   * 不是必经步骤——不点也行，后端在发起认证时会自己发现一次；这里只是让
+   * 「端点填错了」在保存前就看见，而不是等用户去扫码时弹一个看不懂的错。
+   */
+  async function discoverEndpoints(form: any) {
+    const type = String(form?.authType || '');
+    if (type !== 'OAUTH' && type !== 'DEVICE') {
+      message.info('只有 OAuth / 设备码认证需要探授权端点');
+      return;
+    }
+    let config: any;
+    try {
+      config = api.parseAuthJson(form?.authConfig, '认证配置');
+    } catch (error: any) {
+      message.warning(error.message);
+      return;
+    }
+    const hide = message.loading('正在发现授权端点...', 0);
+    try {
+      const meta = await api.AuthDiscover({
+        authConfig: config || undefined,
+        authType: type as any,
+        url: form?.url,
+      });
+      hide();
+      // 手填值优先：探到的只填空格子，不能把用户刚改对的那一项盖掉
+      const merged = {
+        ...config,
+        authorizeUrl:
+          String((config || {}).authorizeUrl || '') ||
+          meta.authorizationEndpoint ||
+          '',
+        deviceAuthorizationUrl:
+          String((config || {}).deviceAuthorizationUrl || '') ||
+          meta.deviceAuthorizationEndpoint ||
+          '',
+        issuer: String((config || {}).issuer || '') || meta.issuer || '',
+        registrationUrl:
+          String((config || {}).registrationUrl || '') ||
+          meta.registrationEndpoint ||
+          '',
+        scopes:
+          String((config || {}).scopes || '') || meta.scopesSupported || '',
+        tokenUrl:
+          String((config || {}).tokenUrl || '') || meta.tokenEndpoint || '',
+      };
+      form.authConfig = api.stringifyAuthJson(merged);
+      message.success('已填入发现的端点');
+    } catch (error: any) {
+      hide();
+      Modal.error({
+        content: error.message || '发现失败',
+        title: '没能发现授权端点',
       });
     }
   }
@@ -99,6 +198,15 @@ export default function createCrudOptions(
                         h('p', `响应时间: ${result.responseTime}ms`),
                       ]),
                     });
+                  } else if (result.authRequired) {
+                    // 表单未保存时无处存凭证（OAuth 的 token 只有保存后走完跳转才有），
+                    // 这里只能告知下一步，不能给「去认证」按钮坑住一个不存在的连接 id
+                    Modal.warning({
+                      content:
+                        result.errorMessage ||
+                        '请先保存连接并完成认证，再回来测试',
+                      title: '需要先完成认证',
+                    });
                   } else {
                     Modal.error({
                       title: '连接测试失败',
@@ -120,6 +228,12 @@ export default function createCrudOptions(
                   });
                 }
               },
+            },
+            // “发现端点”：只探 .well-known、不做动态注册（注册会在 IdP 那边留 client）
+            discoverAuth: {
+              text: '发现端点',
+              order: 4.4,
+              click: ({ form }: any) => void discoverEndpoints(form),
             },
           },
         },
@@ -244,6 +358,112 @@ export default function createCrudOptions(
           },
           column: { show: false },
         },
+        authType: {
+          title: '认证方式',
+          type: 'dict-select',
+          dict: dict({ data: AUTH_TYPES }),
+          addForm: { value: 'NONE' },
+          form: {
+            col: { span: 12 },
+            helper:
+              'OAuth/设备码的取值不填在这里：保存后点行上的「连接认证」完成扫码/登录，' +
+              '平台缓存 token 并在到期前自动续期',
+          },
+          column: { width: 110 },
+        },
+        authScope: {
+          title: '凭证归属',
+          type: 'dict-radio',
+          dict: dict({
+            data: [
+              { label: '连接级共用', value: 'SHARED' },
+              { label: '每人一份', value: 'USER' },
+            ],
+          }),
+          addForm: { value: 'SHARED' },
+          form: {
+            // 扫码登进去的是个人身份，后端对 OAUTH/DEVICE 强制 USER，这里只让静态凭证选
+            show: compute(
+              ({ form }: any) => form?.authType === 'STATIC',
+            ) as unknown as boolean,
+            col: { span: 12 },
+            helper:
+              '「每人一份」每个用户自己填凭证；「连接级共用」一套密钥大家共用（只有静态凭证支持）',
+          },
+          column: { show: false },
+        },
+        authConfig: {
+          title: '认证配置',
+          type: 'textarea',
+          form: {
+            col: { span: 24 },
+            component: {
+              placeholder:
+                '静态凭证: {"fields":[{"key":"API_KEY"}],"headers":{"Authorization":{"field":"API_KEY","prefix":"Bearer "}}}\n' +
+                'OAuth/设备码: 留空即可（自动发现），只有端点特殊时才填 {"issuer":"...","tokenUrl":"..."}',
+              rows: 5,
+            },
+            helper:
+              '静态凭证必填 fields 与 headers/query；clientSecret 属于机密，下发时会被剔掉，重新填一次才生效',
+            rules: [jsonRule('认证配置')],
+            show: authDeclared,
+          },
+          column: { show: false },
+          // 后端下发的是对象，文本域要字符串；提交时再由 api 层转回去
+          valueBuilder({ value, row, form, key }: any) {
+            const text = api.stringifyAuthJson(value);
+            if (row) row[key] = text;
+            if (form) form[key] = text;
+          },
+        },
+        authValues: {
+          title: '凭证取值',
+          type: 'textarea',
+          form: {
+            col: { span: 24 },
+            component: {
+              placeholder:
+                '例如: {"API_KEY": "sk-xxxx"}（键与认证配置里的 fields[].key 对应）',
+              rows: 3,
+            },
+            helper:
+              '只有「静态凭证 + 连接级共用」会落库；留空表示不改动已存的值。归属为「每人一份」时请用「连接认证」填自己那份',
+            rules: [jsonRule('凭证取值')],
+            show: compute(
+              ({ form }: any) => form?.authType === 'STATIC',
+            ) as unknown as boolean,
+          },
+          column: { show: false },
+          // 值绝不下发（接口只回 authConfigured 布尔），这里永远给空框
+          valueBuilder({ row, form, key }: any) {
+            if (row) row[key] = '';
+            if (form) form[key] = '';
+          },
+        },
+        authState: {
+          title: '我的认证状态',
+          type: 'text',
+          form: { show: false },
+          search: { show: false },
+          column: {
+            order: 45,
+            width: 120,
+            // 状态按「看列表这个人」算：USER 档认证每人一份，别人已认证不代表你能用
+            render: ({ row }: any) => {
+              if (!row.authType || row.authType === 'NONE') {
+                return h(Tag, {}, () => '无需认证');
+              }
+              // 嵌套三元会被 prettier 和 unicorn 同时拉扯，这里直接展平
+              let state = { color: 'orange', text: '未认证' };
+              if (row.authorized) {
+                state = { color: 'green', text: '已认证' };
+              } else if (row.authExpired) {
+                state = { color: 'red', text: '已过期' };
+              }
+              return h(Tag, { color: state.color }, () => state.text);
+            },
+          },
+        },
         status: {
           title: '启用状态',
           type: 'dict-switch',
@@ -270,7 +490,7 @@ export default function createCrudOptions(
       },
       rowHandle: {
         fixed: 'right',
-        width: 320,
+        width: 400,
         buttons: {
           edit: aclRowButton({
             action: 'edit',
@@ -309,6 +529,15 @@ export default function createCrudOptions(
             text: '测试连接',
             title: '测试MCP连接',
             onClick: (row) => void testConnection(row),
+          }),
+          connectAuth: aclRowButton({
+            // 只卡 use：被授权的使用者也得能自己扫码，不能只能找 owner 代扫一次
+            action: 'use',
+            icon: SafetyCertificateOutlined,
+            order: 2.5,
+            text: '连接认证',
+            title: '按该连接声明的认证方式完成扫码/填凭证',
+            onClick: (row) => openAuthModal?.(row),
           }),
           viewTools: aclRowButton({
             action: 'tools',

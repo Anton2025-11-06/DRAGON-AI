@@ -58,8 +58,9 @@ def _sanitize_schema(raw: Any) -> dict[str, Any]:
     return {"type": "object", "properties": {}}
 
 
-def make_mcp_tool(mcp_id: int, server_name: str, tool: dict) -> ToolBase:
-    """一个 MCP 远端工具 → 一个 ToolBase 实例（闭包捕获连接与工具标识）。"""
+def make_mcp_tool(mcp_id: int, server_name: str, tool: dict,
+                  user_id: int = 0) -> ToolBase:
+    """一个 MCP 远端工具 → 一个 ToolBase 实例（闭包捕获连接、工具标识与使用者）。"""
     tool_name = str(tool.get("name") or "").strip()
     description = str(tool.get("description") or "").strip()
     # 先算成类体不会重名的局部变量：类体里 `description: str = description or ...`
@@ -103,12 +104,10 @@ def make_mcp_tool(mcp_id: int, server_name: str, tool: dict) -> ToolBase:
                     McpServerService,
                 )
                 result = await McpServerService.call_tool(
-                    mcp_id, tool_name, kwargs or {})
+                    mcp_id, tool_name, kwargs or {}, user_id)
             except Exception as e:  # noqa: BLE001  调用失败回给模型，不炸整轮
                 return ToolChunk(
-                    content=[TextBlock(
-                        text=f"MCP 工具 {display} 调用失败："
-                             f"{type(e).__name__}: {e}")],
+                    content=[TextBlock(text=_failure_text(display, e))],
                     state=ToolResultState.ERROR,
                 )
             parts = [str(result.get("content") or "").strip()]
@@ -130,31 +129,61 @@ def make_mcp_tool(mcp_id: int, server_name: str, tool: dict) -> ToolBase:
     return with_purpose_schema(McpBridge())
 
 
-async def build_mcp_tools(mcp_ids: list[int]) -> tuple[list[ToolBase], list[str]]:
+def _failure_text(display: str, error: Exception) -> str:
+    """调用异常 → 给模型看的一句话。
+
+    未认证/已过期单独成句：模型拿到「尚未认证，请先完成连接认证」才会去请用户
+    页面上点认证，而不是连着重试几次同一个工具（那只会重复失败到轮数用尽）。
+    """
+    from service.service_workflow.services.mcp_auth import McpAuthError
+
+    if isinstance(error, McpAuthError) and error.needs_auth:
+        return (f"MCP 工具 {display} 用不了：{error}。这是需要用户本人完成的连接认证（扫码/"
+                "填凭证），请不要重试，直接告知用户先对该 MCP 连接完成认证再重新提问。")
+    return f"MCP 工具 {display} 调用失败：{type(error).__name__}: {error}"
+
+
+async def build_mcp_tools(mcp_ids: list[int],
+                          user_id: int = 0) -> tuple[list[ToolBase], list[str], list[dict]]:
     """挂载的 MCP 连接 → 工具实例列表（连接不通的跳过并记日志）。
 
-    :return: (工具实例列表, 生效的连接名列表——挂载摘要用)
+    user_id 决定用哪一份凭证：USER 档认证是每人一份的，不传就是拿连接拥有者的
+    身份跑别人的活（越权），所以挂载与调用都得带着这个人。
+
+    :return: (工具实例列表, 生效的连接名列表——挂载摘要用,
+              待认证连接列表——本轮挂不上但用户认证完就能用的那些)
     """
     from common.common_log.log_init import log
 
+    from service.service_workflow.services import mcp_auth
     from service.service_workflow.services.mcp_service import McpServerService
 
     tools: list[ToolBase] = []
     server_names: list[str] = []
+    pending: list[dict] = []
     for mcp_id in [int(i) for i in mcp_ids or []]:
+        name = f"mcp{mcp_id}"
         try:
             row = await McpServerService.get_by_id(mcp_id)
             McpServerService.ensure_usable(row)
-            listed = await McpServerService.list_tools(row, mcp_id)
+            name = str(row.name or name)
+            listed = await McpServerService.list_tools(row, mcp_id, user_id)
+        except mcp_auth.McpAuthError as e:
+            # 只差认证这一步：不能当成「连接坏了」吞掉，要能让本轮回复告诉用户去点认证
+            log.warning("harness mcp mount needs auth: id={} user={} {}", mcp_id, user_id, e)
+            pending.append({"id": mcp_id, "name": name,
+                           "authType": str(row.auth_type or "").upper(),
+                           "expired": e.code == "MCP_AUTH_EXPIRED", "message": str(e)})
+            continue
         except Exception as e:  # noqa: BLE001  单连接失败不影响其它挂载
             log.warning("harness mcp mount skipped: id={} {}", mcp_id, e)
             continue
-        server_name = str(row.name or f"mcp{mcp_id}")
+        server_name = name
         truncated = listed[:MAX_TOOLS_PER_SERVER]
         for tool in truncated:
-            tools.append(make_mcp_tool(mcp_id, server_name, tool))
+            tools.append(make_mcp_tool(mcp_id, server_name, tool, user_id))
         server_names.append(server_name)
         if len(listed) > MAX_TOOLS_PER_SERVER:
             log.warning("harness mcp tools truncated: server={} {}/{}",
                         server_name, MAX_TOOLS_PER_SERVER, len(listed))
-    return tools, server_names
+    return tools, server_names, pending

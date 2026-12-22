@@ -48,7 +48,7 @@ from service.service_harness.services.harness_pubsub import (
     EVT_MODEL_COMPLETED, EVT_TEXT_DELTA, EVT_THINKING_DELTA,
     EVT_TOOL_COMPLETED, EVT_TOOL_RESULT_COMPLETED, EVT_TOOL_STARTED,
     EVT_TURN_ARTIFACTS, EVT_TURN_COMPLETED, EVT_TURN_FAILED, EVT_TURN_INTERRUPTED,
-    EVT_TURN_NUDGE, EVT_TURN_USAGE, publish_turn_event,
+    EVT_TURN_MCP_AUTH, EVT_TURN_NUDGE, EVT_TURN_USAGE, publish_turn_event,
 )
 from service.service_harness.services.harness_trace import (
     TraceCollector, model_frame, observed_status, persist_turn_trace,
@@ -262,6 +262,22 @@ async def _publish_nudge_frame(turn_id: str, evt) -> bool:
         "unfinished": meta.get("unfinished"),
     })
     return True
+
+
+async def _publish_mcp_auth_frame(turn_id: str, bundles) -> None:
+    """本轮只差认证的 MCP 连接 → turn.mcp_auth 帧（两条流水线共用这一处判定）。
+
+    按 mcp id 去重合并：编排里多个成员挂同一个未认证连接时，页面只需弹一个认证框。
+    本帧与 turn.nudge 同为只活不落地（刷新后靠 picker 上的未认证徽章自己重画）。
+    """
+    merged: dict[int, dict] = {}
+    for bundle in bundles or []:
+        summary = getattr(bundle, "summary", None) or {}
+        for item in summary.get("mcpAuthPending") or []:
+            if isinstance(item, dict):
+                merged[int(item.get("id") or 0)] = item
+    if merged:
+        await _publish(turn_id, EVT_TURN_MCP_AUTH, {"mcps": list(merged.values())})
 
 
 async def _run_with_stop_watch(turn_id: str, consume, poll_s: float = INTERRUPT_POLL_S) -> bool:
@@ -660,6 +676,9 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
         stream = None  # reply_stream 生成器引用：收尾显式 aclose，见 finally
         try:
             await _publish(turn_id, "turn.started", {})
+            # 挂载阶段就只差认证的连接立刻推一帧：模型跑完整轮才发现（或者根本不发现）
+            # 对用户太晚，页面得当场给一个「去认证」的入口
+            await _publish_mcp_auth_frame(turn_id, [mounted])
             # M3 HITL 恢复：上轮挂起的待答（AskUser / 授权确认）由本轮用户
             # 消息续答（demo drain_hitl 的跨轮版，一轮答一个挂起）；无挂起才
             # 走正常 UserMsg。注意：续答分支必须用原始消息（可能是 answers 的

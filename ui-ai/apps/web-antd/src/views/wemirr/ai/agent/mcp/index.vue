@@ -7,16 +7,20 @@ import AclGrantModal from '../../shared/components/AclGrantModal.vue';
 import createCrudOptions from './crud';
 
 const ToolsModal = defineAsyncComponent(() => import('./ToolsModal.vue'));
+const AuthModal = defineAsyncComponent(() => import('./AuthModal.vue'));
 
 export default defineComponent({
   name: 'McpServerConfigPageList',
   components: {
     AclGrantModal,
+    AuthModal,
     ToolsModal,
   },
   setup() {
     const crudRef = ref();
     const crudBinding = ref();
+    // useFs 在 onMounted 里才拿得到 expose，但弹窗回调要能用它刷新，先占个位
+    let crudExpose: any = null;
 
     // 工具查看弹窗
     const toolsModalVisible = ref(false);
@@ -36,17 +40,30 @@ export default defineComponent({
       grantModalVisible.value = true;
     };
 
+    // 连接认证弹窗：认证只改后端存的凭证，本页要知道的唯一事实是「列得重画」
+    const authModalVisible = ref(false);
+    const authItem = ref<any>(null);
+
+    const openAuthModal = (row: any) => {
+      authItem.value = row;
+      authModalVisible.value = true;
+    };
+
+    const onAuthSuccess = () => crudExpose?.doRefresh();
+
     onMounted(() => {
-      const { crudExpose } = useFs({
+      const fs = useFs({
         crudBinding,
         crudRef,
         createCrudOptions,
         context: {
+          openAuthModal,
           openGrantModal,
           openToolsModal,
         },
       });
 
+      crudExpose = fs.crudExpose;
       crudExpose.doRefresh();
     });
 
@@ -57,6 +74,9 @@ export default defineComponent({
       selectedMcpServer,
       grantModalVisible,
       grantItem,
+      authModalVisible,
+      authItem,
+      onAuthSuccess,
     };
   },
 });
@@ -79,6 +99,15 @@ export default defineComponent({
       resource-code="mcp"
       :resource-id="grantItem.id"
       :resource-name="grantItem.name"
+    />
+
+    <AuthModal
+      v-if="authItem"
+      v-model:open="authModalVisible"
+      :key="authItem.id"
+      :mcp-id="authItem.id"
+      :mcp-name="authItem.name"
+      @success="onAuthSuccess"
     />
   </fs-page>
 </template>

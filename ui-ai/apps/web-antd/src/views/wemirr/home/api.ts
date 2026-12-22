@@ -235,6 +235,22 @@ export interface PendingQuestion {
   multiSelect: boolean;
 }
 
+/**
+ * mcp 口返回的「只差本人认证」连接（后端按看列表这个人算）
+ *
+ * authType 为 NONE / authorized 为 true 时不会出现在这里；expired 区分
+ * 「从未扫过」与「扫过但登录态过期」（两种都能现场重认证）。
+ */
+export interface HarnessMcpAuthPending {
+  id: number;
+  name: string;
+  /** NONE/STATIC/OAUTH/DEVICE（NONE 不会进这份清单） */
+  authType?: string;
+  expired?: boolean;
+  /** 后端原文（已说清卡在哪一步），直接当提醒文案用 */
+  message?: string;
+}
+
 /** SSE 协议帧（data: {json}；type 与 worker 侧 publish 的口径一致） */
 export interface HarnessFrame {
   type:
@@ -248,6 +264,7 @@ export interface HarnessFrame {
     | 'turn.completed'
     | 'turn.failed'
     | 'turn.interrupted'
+    | 'turn.mcp_auth'
     | 'turn.nudge'
     | 'turn.started'
     | 'turn.usage';
@@ -306,6 +323,8 @@ export interface HarnessFrame {
   sources?: TraceSource[];
   /** turn.usage 的定稿汇总 */
   summary?: TraceSummary;
+  /** turn.mcp_auth：本轮挂不上、只差认证的 MCP 连接（页面据此弹现场认证） */
+  mcps?: HarnessMcpAuthPending[];
 }
 
 // ==================== API 接口（harness 深度探索） ====================
@@ -365,10 +384,10 @@ export function HarnessChat(body: {
   /** 本轮模型；选了智能体时可不传（用智能体自带的模型），传了则覆盖它 */
   modelId?: number;
   mounts?: Partial<HarnessMounts>;
-  sessionId: number;
+  orchConfigId?: number;
   /** 选了智能体时传：worker 据此分派单/团队/目标/SOP 运行时（不传=纯深度探索） */
   orchMode?: HarnessOrchMode;
-  orchConfigId?: number;
+  sessionId: number;
 }) {
   return defHttp.post<{ turnId: string }>('/api/harness/chat', body);
 }
@@ -516,6 +535,14 @@ export interface HarnessOptionItem {
   code?: string;
   /** MCP 连接类型（mcp 口返回：SSE/STDIO） */
   type?: string;
+  /** 认证方式（mcp 口返回：NONE/STATIC/OAUTH/DEVICE） */
+  authType?: string;
+  /** 本人是否已认证（mcp 口返回，未认证的不能直接挂载） */
+  authorized?: boolean;
+  /** token 已过期（与“从未认证”分开说，前者是重扫） */
+  authExpired?: boolean;
+  /** 本人 token 的到期时刻（秒级） */
+  authExpiresAt?: null | number;
 }
 
 /** 四类能力挂载候选（use 口径：自建 ∪ ACL 授权；选得中即挂得上） */

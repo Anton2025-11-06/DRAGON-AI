@@ -45,6 +45,10 @@ class TokenCheckMiddleware(BaseHTTPMiddleware):
         # 文件名含 uuid 且受存储层有效期约束；上传/删除仍需登录态，不在此列）
         "/api/workflow/workflow-files/download",
         "/api/workflow/workflow-files/upload",
+        # MCP 连接认证的 OAuth 回跳落点：第三方 IdP 在另一个窗口里把浏览器重定向
+        # 过来，不可能带我们的登录头；身份靠一次性、短 TTL 的 state 认回（只完成
+        # “换 token 入库”这一步），后面的状态查询/发起认证仍走正常鉴权
+        "/api/workflow/mcp-auth/oauth/callback",
     ]
 
     async def dispatch(self, request: Request, call_next):

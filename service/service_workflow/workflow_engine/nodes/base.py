@@ -151,6 +151,17 @@ class BaseNodeExecutor:
             raise NodeExecutionError(f"节点「{self.node.label}」未配置模型")
         return int(model_id)
 
+    @property
+    def auth_user_id(self) -> int:
+        """本次执行该用谁的连接凭证（MCP 的 USER 档认证是每人一份）。
+
+        取「谁点的运行」而不是工作流归属人：扫码/OAuth 拿到的 token 代表的是那个
+        人的账号身份，拿归属人的凭证跑别人触发的执行等于替他操作账号。API Key、
+        定时触发拿不到用户（=0），USER 档认证此时会在调用处抛「尚未认证」，
+        SHARED 档凭证不看这个值、照常可用。
+        """
+        return int(getattr(self.runtime, "user_id", 0) or 0)
+
 
 # ==================== 校验工具（供 validate_node 使用） ====================
 

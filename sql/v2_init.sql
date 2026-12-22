@@ -543,6 +543,16 @@ CREATE TABLE IF NOT EXISTS `tb_mcp_server` (
     `args` VARCHAR(1000) DEFAULT NULL COMMENT 'STDIO 启动参数 JSON 数组',
     `env` VARCHAR(1000) DEFAULT NULL COMMENT '环境变量 JSON 对象',
     `description` VARCHAR(500) DEFAULT NULL COMMENT 'MCP 描述（这个连接是做什么的）',
+    -- 认证方式（对齐 workbuddy 连接器实测形态，详见 services/mcp_auth.py 头注释）：
+    --   NONE   直连，不带凭证（旧数据默认，等价于改造前的行为）
+    --   STATIC 静态凭证 → 请求头 / URL query 注入（API Key、AK+SK、多字段）
+    --   OAUTH  标准 MCP OAuth 2.1：.well-known 发现 + RFC7591 动态注册 + PKCE + refresh
+    --   DEVICE 设备码扫码：verification_uri + user_code + 轮询
+    -- VARCHAR(16) 与 type 列同理：最长的 OAUTH/DEVICE 只有 6，留足冗余但不浪费
+    `auth_type` VARCHAR(16) NOT NULL DEFAULT 'NONE' COMMENT '认证方式 NONE/STATIC/OAUTH/DEVICE',
+    `auth_config` TEXT DEFAULT NULL COMMENT '认证声明 JSON（表单字段、header/query 映射、OAuth 端点覆盖）',
+    `auth_secret` TEXT DEFAULT NULL COMMENT '连接级共享凭证值 JSON（auth_scope=SHARED 时用，绝不下发前端）',
+    `auth_scope` VARCHAR(8) NOT NULL DEFAULT 'SHARED' COMMENT '凭证归属 SHARED-连接级共用 / USER-每人一份',
     `status` TINYINT NOT NULL DEFAULT 1 COMMENT '0-停用 1-启用',
     `created_by` BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '创建人用户ID',
     `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -552,6 +562,33 @@ CREATE TABLE IF NOT EXISTS `tb_mcp_server` (
     PRIMARY KEY (`id`),
     KEY `idx_name` (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='MCP 服务器连接配置表';
+
+-- 5.1.1 MCP 认证凭证表（OAuth / 设备码 / 用户级静态凭证的落库处）
+--   为什么落库不落 Redis：Redis 一重启或一驱逐，用户就得重新扫一次码；深度探索一轮
+--   对话动辄几分钟，中途掉凭证比多存一张表贵得多。Redis 只留「正在进行的授权」这类
+--   十分钟就作废的中间态（state / device_code）。
+--   user_id=0 是保留值 = 连接级共享凭证（auth_scope=SHARED 的静态凭证不走这里，
+--   直接存 tb_mcp_server.auth_secret；这里只放需要过期/续期语义的凭证）。
+CREATE TABLE IF NOT EXISTS `tb_mcp_credential` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `mcp_id` BIGINT UNSIGNED NOT NULL COMMENT 'tb_mcp_server.id',
+    `user_id` BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '凭证归属用户 0-连接级',
+    `auth_type` VARCHAR(16) NOT NULL DEFAULT 'OAUTH' COMMENT '来源认证方式 OAUTH/DEVICE/STATIC',
+    `access_token` TEXT DEFAULT NULL COMMENT '访问令牌（注入 Authorization 头或按映射注入）',
+    `refresh_token` TEXT DEFAULT NULL COMMENT '刷新令牌（到期自动续期用，无则过期即需重连）',
+    `token_type` VARCHAR(32) DEFAULT 'Bearer' COMMENT '令牌类型',
+    `scope` VARCHAR(500) DEFAULT NULL COMMENT '实际授予的 scope',
+    `expires_at` DATETIME DEFAULT NULL COMMENT 'access_token 到期时刻 NULL=永不过期',
+    `refresh_expires_at` DATETIME DEFAULT NULL COMMENT 'refresh_token 到期时刻',
+    `client_id` VARCHAR(255) DEFAULT NULL COMMENT '动态注册拿到的 client_id（同 issuer 复用，免重复注册）',
+    `issuer` VARCHAR(255) DEFAULT NULL COMMENT '授权服务器 issuer（发现结果快照，变了就该重连）',
+    `status` VARCHAR(16) NOT NULL DEFAULT 'ACTIVE' COMMENT 'ACTIVE-可用 REVOKED-已断开 EXPIRED-续期失败待重连',
+    `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `update_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_mcp_user` (`mcp_id`, `user_id`),
+    KEY `idx_credential_expires` (`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='MCP 认证凭证表（token 缓存与过期校验）';
 
 -- 5.2 动态 Python 函数工具表（源码入库，执行走受限沙箱）
 CREATE TABLE IF NOT EXISTS `tb_tool` (

@@ -215,7 +215,9 @@ class McpToolNodeExecutor(BaseNodeExecutor):
         if not server_id or not tool_name:
             raise ValueError(f"节点「{self.node.label}」未选择 MCP 连接或工具")
         arguments = py_sandbox.resolve_kwargs(cfg.get("inputs") or [], ctx.resolve_ref)
-        result = await McpServerService.call_tool(int(server_id), str(tool_name), arguments)
+        # 带上执行人：USER 档认证的连接是每人一份 token，不带就等于永远取不到凭证
+        result = await McpServerService.call_tool(int(server_id), str(tool_name), arguments,
+                                                 self.auth_user_id)
         if result.get("isError"):
             raise ValueError(f"MCP 工具 {tool_name} 调用失败: {result.get('content') or '未知错误'}")
         content = result.get("content")
