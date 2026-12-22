@@ -37,6 +37,76 @@ const authDeclared = compute(
   ({ form }: any) => !!form?.authType && form.authType !== 'NONE',
 ) as unknown as boolean;
 
+/** STDIO 起的是子进程，没有浏览器回跳地址，这两种认证选了也永远认证不完 */
+const STDIO_UNSUPPORTED_AUTH = new Set(['DEVICE', 'OAUTH']);
+
+/**
+ * 认证配置的示例与说明，按「认证方式」各留一份。
+ *
+ * 原来一个 placeholder 把四种方式的示例全堆在一起，用户选了 CLI 还得自己在几段文字里
+ * 认领哪一段是自己的、不相关的三段照样占满屏幕；改成跟着 authType 走，框里只出现
+ * 当前这一种该看的内容，可以留空的那两类直接说「留空即可」。
+ */
+const AUTH_HINTS: Record<string, { helper: string; placeholder: string }> = {
+  CLI: {
+    placeholder:
+      '{"installCommand":"npm i -g xxx-cli","checkCommand":"command -v xxx",' +
+      '"loginCommand":"xxx auth login --device -y","statusCommand":"xxx auth status --format json",' +
+      '"statusMatchJson":{"authenticated":true},"tokenPath":"~/.xxx/token.json",' +
+      '"tokenField":"accessToken","authUrlDomain":"login.xxx.com"}',
+    helper:
+      '必填：loginCommand、statusCommand、登录判据（statusMatch 或 statusMatchJson）、' +
+      'token 取回口（tokenCommand 或 tokenPath）。登录命令得选不等本机回调的形态——沙箱里的 ' +
+      '127.0.0.1 不是用户浏览器那台机器，dws 用 --device。命令跑在沙箱里，只能在深度探索页现场认证；' +
+      '可选 installCommand/checkCommand/loginTimeout/pathExtra/' +
+      'loginEnv（跑命令前导出到沙箱 shell，如 DWS_CHANNEL）',
+  },
+  DEVICE: {
+    placeholder:
+      '留空即可\n端点特殊时才填: {"issuer":"https://auth.example.com",' +
+      '"deviceAuthorizationUrl":"https://.../device","scopes":"read"}',
+    helper:
+      '留空即可：保存后自动发现设备码端点。端点特殊时才填，可点「发现端点」先把端点填进来再改',
+  },
+  OAUTH: {
+    placeholder:
+      '留空即可\n端点特殊时才填: {"issuer":"https://auth.example.com",' +
+      '"authorizeUrl":"...","tokenUrl":"...","scopes":"openid","clientId":"..."}',
+    helper:
+      '留空即可：保存后自动发现端点、按需动态注册客户端。要覆盖就点「发现端点」先把端点填进来再改；' +
+      '钉钉这类非标 IdP 另有 pkce/tokenBody/paramAliases/authorizeParams 四个口子；' +
+      'clientSecret 只写不读：这里不填即沿用已存的那份，填新值才替换，填空串才是清空',
+  },
+  STATIC: {
+    placeholder:
+      '{"fields":[{"key":"API_KEY","label":"API Key","secret":true}],' +
+      '"headers":{"Authorization":{"field":"API_KEY","prefix":"Bearer "}}}',
+    helper:
+      '必填：fields（至少一项、key 不重复）+ headers 或 query 至少一个注入位置；' +
+      '映射里引用的 field 必须在 fields 里声明过',
+  },
+};
+
+/** 认证方式为空（老数据）或将来加了新类型时的兜底，别让框里一点提示都没有 */
+const AUTH_HINT_FALLBACK = {
+  helper: 'JSON 对象格式',
+  placeholder: '{"...":"..."}',
+};
+
+/**
+ * 按认证方式取示例/说明。
+ *
+ * fast-crud 运行时支持 compute 嵌在任何配置值里（含 component.placeholder），但它的
+ * .d.ts 把这些位置都声明成了字面量类型，只能断言回去。
+ */
+function authHint(field: 'helper' | 'placeholder') {
+  return compute(
+    ({ form }: any) =>
+      AUTH_HINTS[String(form?.authType || '')]?.[field] ??
+      AUTH_HINT_FALLBACK[field],
+  ) as unknown as string;
+}
+
 /** 认证配置里的 JSON 文本域就地校验：错到提交才报会被当成“保存失败”，看不出哪一行 */
 function jsonRule(label: string) {
   return {
@@ -231,9 +301,14 @@ export default function createCrudOptions(
               },
             },
             // “发现端点”：只探 .well-known、不做动态注册（注册会在 IdP 那边留 client）
+            // 只有 OAuth / 设备码有授权端点可探，其他方式下这个按钮纯属多余
             discoverAuth: {
               text: '发现端点',
               order: 4.4,
+              show: compute(
+                ({ form }: any) =>
+                  form?.authType === 'DEVICE' || form?.authType === 'OAUTH',
+              ) as unknown as boolean,
               click: ({ form }: any) => void discoverEndpoints(form),
             },
           },
@@ -259,12 +334,12 @@ export default function createCrudOptions(
           form: {
             rules: [{ required: true, message: '请输入 MCP 描述' }],
             component: {
-              placeholder: '必填，描述这个 MCP 连接是做什么的',
+              placeholder: '这个 MCP 连接是做什么的',
               rows: 2,
             },
             col: { span: 24 },
             helper:
-              '作为深度探索智能体的工具描述，用于让模型判断该调用哪个工具，务必写清楚能力边界',
+              '深度探索智能体靠这句话决定调不调这个工具，写清能做什么、不能做什么',
           },
           column: { width: 200, ellipsis: true, show: false },
         },
@@ -285,31 +360,58 @@ export default function createCrudOptions(
           addForm: {
             value: 'SSE',
           },
+          form: {
+            helper:
+              'STDIO 起子进程，填启动命令；SSE / Streamable HTTP 填连接地址',
+          },
+          // 换了类型，能用的认证方式就跟着变了：这里顺手把已经不支持的那个值复位，
+          // 免得留着一个下拉里都看不见的选项，保存到表单外才发现存不下去
+          valueChange({ form, value }: any) {
+            // 表格里单元格的值变化也会走到这里，那边没有 form
+            if (!form) {
+              return;
+            }
+            if (
+              value === 'STDIO' &&
+              STDIO_UNSUPPORTED_AUTH.has(String(form.authType))
+            ) {
+              form.authType = 'NONE';
+              message.info(
+                'STDIO 连接不支持 OAuth / 设备码，认证方式已复位为「无需认证」',
+              );
+            }
+          },
           column: {
             width: 150,
           },
         },
         command: {
-          title: 'STDIO命令',
+          title: '启动命令',
           type: 'text',
           form: {
+            // 下面这几个框按连接类型出现：不相关的不占位置，用户不必在几个空框前认领
+            show: compute(
+              ({ form }: any) => form?.type === 'STDIO',
+            ) as unknown as boolean,
             component: {
               placeholder: '例如: npx',
             },
-            helper: 'STDIO模式下的可执行命令',
           },
           column: { show: false },
         },
         args: {
-          title: 'STDIO参数',
+          title: '启动参数',
           type: 'textarea',
           form: {
+            show: compute(
+              ({ form }: any) => form?.type === 'STDIO',
+            ) as unknown as boolean,
             component: {
-              placeholder: '例如: ["@modelcontextprotocol/server-filesystem"]',
+              placeholder:
+                'JSON 数组，例如: ["@modelcontextprotocol/server-filesystem", "/data"]',
               rows: 3,
             },
             col: { span: 24 },
-            helper: 'JSON数组格式，例如: ["arg1", "arg2"]',
           },
           column: { show: false },
           // 将JSON字符串转换为格式化的文本用于显示
@@ -334,15 +436,12 @@ export default function createCrudOptions(
             show: compute(
               ({ form }: any) => form?.type !== 'STDIO',
             ) as unknown as boolean,
-            // rules: [
-            //   { required: true, message: '请输入连接 URL', trigger: 'change' },
-            // ],
+            // rules 里的必填没留：STDIO 下 url 本就为空，一刀切的 required 会拦住保存
             component: {
               placeholder:
                 'SSE: http://localhost:3000/sse；HTTP: https://host/mcp',
             },
-            helper:
-              'SSE 填 sse 端点，Streamable HTTP 填 mcp 端点（两者不通用，按 server 文档选）',
+            helper: '两种端点不通用，按 server 文档填',
           },
           column: { show: false },
         },
@@ -350,12 +449,17 @@ export default function createCrudOptions(
           title: '环境变量',
           type: 'textarea',
           form: {
+            // HTTP 模式的凭证进请求头，这份 env 只有 STDIO 子进程会真的读到
+            // （后端对 SSE 只校验 JSON 格式是否合法，并不注入）
+            show: compute(
+              ({ form }: any) => form?.type === 'STDIO',
+            ) as unknown as boolean,
             col: { span: 24 },
             component: {
               placeholder: '例如: {"API_KEY": "your-key", "DEBUG": "true"}',
               rows: 3,
             },
-            helper: 'JSON对象格式，例如: {"KEY": "value"}',
+            helper: '注入给 STDIO 子进程；静态凭证会自动注入，不必写在这里',
           },
           column: { show: false },
         },
@@ -366,10 +470,20 @@ export default function createCrudOptions(
           addForm: { value: 'NONE' },
           form: {
             col: { span: 12 },
+            component: {
+              // 下拉里只留当前连接类型用得上的方式（options 优先于 dict.data，
+              // 列表那一列仍按完整字典渲染彩色标签）
+              options: compute(({ form }: any) =>
+                form?.type === 'STDIO'
+                  ? AUTH_TYPES.filter(
+                      (item) => !STDIO_UNSUPPORTED_AUTH.has(item.value),
+                    )
+                  : AUTH_TYPES,
+              ) as unknown as any[],
+            },
             helper:
-              'OAuth/设备码的取值不填在这里：保存后点行上的「连接认证」完成扫码/登录，' +
-              '平台缓存 token 并在到期前自动续期；CLI 托管的登录命令要跑在沙箱里，' +
-              '只能到深度探索页现场发起',
+              '选完方式，下面只出现这一种需要配的项；OAuth/设备码/CLI 的凭证不填这里，' +
+              '保存后点行上的「连接认证」扫码或登录，token 自动续期',
           },
           column: { width: 110 },
         },
@@ -390,7 +504,7 @@ export default function createCrudOptions(
             ) as unknown as boolean,
             col: { span: 12 },
             helper:
-              '「每人一份」每个用户自己填凭证；「连接级共用」一套密钥大家共用（只有静态凭证支持）',
+              '连接级共用：密钥填在下面；每人一份：各自在「连接认证」里填',
           },
           column: { show: false },
         },
@@ -400,22 +514,10 @@ export default function createCrudOptions(
           form: {
             col: { span: 24 },
             component: {
-              placeholder:
-                '静态凭证: {"fields":[{"key":"API_KEY"}],"headers":{"Authorization":{"field":"API_KEY","prefix":"Bearer "}}}\n' +
-                'OAuth/设备码: 留空即可（自动发现），只有端点特殊时才填 {"issuer":"...","tokenUrl":"..."}\n' +
-                '非标 IdP: {"pkce":false,"tokenBody":"json","paramAliases":{"grant_type":"grantType"},"authorizeParams":{"prompt":"consent"}}\n' +
-                'CLI 托管: {"installCommand":"npm i -g xxx-cli","checkCommand":"command -v xxx",' +
-                '"loginCommand":"xxx auth login --device -y","statusCommand":"xxx auth status --format json",' +
-                '"statusMatchJson":{"authenticated":true},"loginEnv":{"DWS_CHANNEL":"xxx"},' +
-                '"tokenPath":"~/.xxx/token.json","tokenField":"accessToken","authUrlDomain":"login.xxx.com"}',
+              placeholder: authHint('placeholder'),
               rows: 5,
             },
-            helper:
-              '静态凭证必填 fields 与 headers/query；CLI 托管必填 loginCommand/statusCommand/' +
-              '登录判据/token 取回口（tokenCommand 或 tokenPath）。CLI 的登录命令得选不依赖本机' +
-              '回调的形态（沙箱里的 127.0.0.1 不是用户浏览器那台，拿 loopback 接 code 天生跑不通，' +
-              'dws 用 --device）。clientSecret 与 loginEnv 里的机密值属于机密，下发时脱敏，' +
-              '没改动就别重填',
+            helper: authHint('helper'),
             rules: [jsonRule('认证配置')],
             show: authDeclared,
           },
@@ -433,15 +535,15 @@ export default function createCrudOptions(
           form: {
             col: { span: 24 },
             component: {
-              placeholder:
-                '例如: {"API_KEY": "sk-xxxx"}（键与认证配置里的 fields[].key 对应）',
+              placeholder: '例如: {"API_KEY": "sk-xxxx"}',
               rows: 3,
             },
-            helper:
-              '只有「静态凭证 + 连接级共用」会落库；留空表示不改动已存的值。归属为「每人一份」时请用「连接认证」填自己那份',
+            helper: '键对应认证配置里的 fields[].key；留空表示不改动已存的值',
             rules: [jsonRule('凭证取值')],
+            // 归属为「每人一份」时这些值属于各个用户，不归连接配置管
             show: compute(
-              ({ form }: any) => form?.authType === 'STATIC',
+              ({ form }: any) =>
+                form?.authType === 'STATIC' && form?.authScope !== 'USER',
             ) as unknown as boolean,
           },
           column: { show: false },
@@ -547,10 +649,12 @@ export default function createCrudOptions(
             icon: SafetyCertificateOutlined,
             order: 2.5,
             text: '连接认证',
+            // 无需认证的连接没任何东西可认证，按钮摆着只会让人自问是不是漏了一步
+            when: (row: any) => !!row?.authType && row.authType !== 'NONE',
             // CLI 托管在本页连不上：登录命令要有沙箱可跑，而执行通道只在 service_harness 那边
             disabled: (row: any) => row?.authType === 'CLI',
             title:
-              '按该连接声明的认证方式完成扫码/填凭证（CLI 托管不支持在这里发起，请到深度探索页现场认证）',
+              '按该连接声明的认证方式完成扫码/填凭证（CLI 托管请去深度探索页现场认证）',
             onClick: (row) => openAuthModal?.(row),
           }),
           viewTools: aclRowButton({

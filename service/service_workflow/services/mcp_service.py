@@ -501,8 +501,10 @@ class McpServerService:
         回跳地址，配了也永远认证不完（不如在保存时就拒掉）。CLI 托管反而就是 STDIO
         那一档的常见形态——厂商给一条登录命令 + 一个 stdio server，token 走环境变量注入。
 
-        old_cfg 是库里那份：auth_config 整份覆盖写，而 public_config 下发时会把 loginEnv
-        里的机密值脱敏成 ***，不拿旧值补回，用户改个连接名就会把 DWS_CLIENT_SECRET 洗掉。
+        old_cfg 是库里那份：auth_config 整份覆盖写，而 public_config 下发时恰恰把两处
+        机密剔掉了——loginEnv 里撞名的值脱敏成 ***，clientSecret 干脆不出现（只回一个
+        hasClientSecret 布尔）。不按库里旧值补回，用户改个连接名就会把 DWS_CLIENT_SECRET
+        和 clientSecret 一起洗掉，而下一次换 token 才报一个看不懂的 401。
         """
         if auth_type is None:
             return {}
@@ -513,12 +515,24 @@ class McpServerService:
                                                                       mcp_auth.AUTH_DEVICE):
             raise ValueError("STDIO 连接不支持 OAuth/设备码认证（无浏览器回跳地址），"
                              "请改用静态凭证")
-        checked_env = checked["authConfig"].get("loginEnv")
+        checked_cfg = checked["authConfig"]
+        # hasClientSecret 是下发时才添的只读标记（见 public_config），表单原样带回来不该落库
+        checked_cfg.pop("hasClientSecret", None)
+        checked_env = checked_cfg.get("loginEnv")
         old_env = (old_cfg or {}).get("loginEnv")
         if isinstance(checked_env, dict) and isinstance(old_env, dict):
             for k, v in checked_env.items():
                 if v == mcp_auth.ENV_MASK and old_env.get(k):
                     checked_env[k] = old_env[k]
+        # clientSecret 同病，但表单里连 *** 都不会出现（下发时整个键被剔），所以这里的
+        # 口径是「提交里没有这个键 = 本次不改」；显式写 "clientSecret": "" 才算清空
+        #（想清掉的人能在文本域里直接这么写）。只有 OAuth/设备码会读它，其他档不掺和。
+        if checked["authType"] in (mcp_auth.AUTH_OAUTH, mcp_auth.AUTH_DEVICE):
+            old_secret = str((old_cfg or {}).get("clientSecret") or "")
+            submitted = checked_cfg.get("clientSecret")
+            if old_secret and (submitted is None
+                               or str(submitted).strip() == mcp_auth.ENV_MASK):
+                checked_cfg["clientSecret"] = old_secret
         # USER 档的值不进 auth_secret（它们进凭证表），此时 auth_secret 一律不写
         keep_secret = checked["authScope"] == mcp_auth.SCOPE_SHARED and bool(auth_secret)
         return {

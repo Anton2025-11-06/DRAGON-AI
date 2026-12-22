@@ -1026,11 +1026,11 @@ SET @m_kb_subscribe = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_kb
 INSERT IGNORE INTO `tb_menu` (`parent_id`, `menu_name`, `menu_type`, `path`, `component`, `icon`, `sort`) VALUES
 (@d_agent, '工作流编排', 2, 'workflow', 'views/wemirr/ai/workflow/list/index.vue', 'lucide:workflow', 1),
 (@d_agent, '技能管理',   2, 'skill',    'views/wemirr/ai/agent/skill/index.vue',   'lucide:sparkles', 2),
-(@d_agent, 'MCP连接',    2, 'mcp',      'views/wemirr/ai/agent/mcp/index.vue',     'lucide:wrench',   3),
+(@d_agent, '连接器与MCP',    2, 'mcp',      'views/wemirr/ai/agent/mcp/index.vue',     'lucide:wrench',   3),
 (@d_agent, '工具管理',   2, 'tool',     'views/wemirr/ai/agent/tool/index.vue',    'lucide:code',     4);
 SET @m_workflow = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_agent AND `menu_name` = '工作流编排');
 SET @m_skill = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_agent AND `menu_name` = '技能管理');
-SET @m_mcp = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_agent AND `menu_name` = 'MCP连接');
+SET @m_mcp = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_agent AND `menu_name` = '连接器与MCP');
 SET @m_tool = (SELECT `menu_id` FROM `tb_menu` WHERE `parent_id` = @d_agent AND `menu_name` = '工具管理');
 
 -- 9.5 模型广场下的页面菜单

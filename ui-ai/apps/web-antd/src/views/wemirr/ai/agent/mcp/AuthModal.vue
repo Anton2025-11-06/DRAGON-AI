@@ -79,6 +79,10 @@ const pollNote = ref('');
 // CLI 专用的两份进度：沙箱里现在在哪个阶段、登录日志尾部（只看进度不当判据）
 const cliStage = ref('');
 const cliLog = ref('');
+// 轮询连续失败次数（第二次才判死）与「能不能只重试一次取回」：后者跟着失败来源走，
+// 超时造成的失败不该再给重试按钮（会话已经作废了）
+let pollFails = 0;
+const cliRetryable = ref(false);
 
 let pollTimer: null | ReturnType<typeof setTimeout> = null;
 let tickTimer: null | ReturnType<typeof setInterval> = null;
@@ -185,6 +189,7 @@ async function checkOnce() {
       // CLI 走 harness 的沙箱口：一次往返带回了链接、进度与结果（探成则后端顺手把
       // token 收回凭证库，worker 建连只能用库里那份，不收回来说什么都是假的「已认证」）
       const ret = await api.CliAuthPoll(props.mcpId, props.sessionId);
+      pollFails = 0;
       if (ret.authorized) {
         finish(ret.expiresAt ?? null);
         return;
@@ -235,10 +240,39 @@ async function checkOnce() {
       later(3);
     }
   } catch (error: any) {
+    const msg = error?.message || '未知错误';
+    if (phase.value === 'cli') {
+      // CLI 这一路的报错几乎都是配置指错了地方或沙箱起不来，重试不会自己好：连着
+      // 两次就停下来把话说完，而不是在「正在安装」那行底下永远挂着一句橙色小字
+      // （只给一次容错，免得一次网络抖动就把刚扫完的码判死）
+      pollFails += 1;
+      if (pollFails >= 2) {
+        stopTimers();
+        phase.value = 'failed';
+        cliRetryable.value = true;
+        errorText.value = `沙箱里检查登录结果失败：${msg}`;
+        return;
+      }
+      pollNote.value = `查询认证状态失败：${msg}`;
+      later(3);
+      return;
+    }
     // 一次网络抖动不该把用户的扫码过程判死，接着轮下一次
-    pollNote.value = `查询认证状态失败：${error?.message || '未知错误'}`;
+    pollNote.value = `查询认证状态失败：${msg}`;
     later(phase.value === 'device' ? 5 : 3);
   }
+}
+
+/** 回到轮询：配置改对了而沙箱里那份登录态还在时，不该逼用户再扫一次码 */
+function retryCli() {
+  pollFails = 0;
+  cliRetryable.value = false;
+  pollNote.value = '';
+  errorText.value = '';
+  phase.value = 'cli';
+  if (remain.value <= 0) remain.value = 60;
+  startTick();
+  later(1);
 }
 
 async function start() {
@@ -250,6 +284,8 @@ async function start() {
   authorizeUrl.value = '';
   cliStage.value = '';
   cliLog.value = '';
+  pollFails = 0;
+  cliRetryable.value = false;
   phase.value = 'loading';
   try {
     // 先问一句现在通没通：已认证的连接不该被再推去扫一次码（那会用一次新授权
@@ -589,7 +625,10 @@ onBeforeUnmount(() => {
 
       <template v-else-if="phase === 'failed'">
         <a-alert :message="errorText || '认证未完成'" show-icon type="error" />
+        <!-- 失败时把日志尾部留着：那几行往往就是真正原因（装包失败、命令没找到） -->
+        <div v-if="cliLog" class="auth-log">{{ cliLog }}</div>
         <div class="auth-actions">
+          <a-button v-if="cliRetryable" @click="retryCli">再查一次</a-button>
           <a-button type="primary" @click="start">重新发起认证</a-button>
           <a-button @click="close">关闭</a-button>
         </div>

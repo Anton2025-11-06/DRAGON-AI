@@ -1077,7 +1077,7 @@ export const useDebugStore = defineStore('debug', () => {
       }
       case 'MCP_TOOL': {
         suggestions.push(
-          '检查 MCP 连接是否正常（可在「智能体 - MCP」页测试连接）',
+          '检查 MCP 连接是否正常（可在「智能体 - 连接器与MCP」页测试连接）',
           '确认工具入参已绑定上游变量或自定义值',
           '查看工具返回内容：MCP 侧报错（isError）会直接判定节点失败',
         );

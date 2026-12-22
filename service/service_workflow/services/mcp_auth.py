@@ -1124,11 +1124,50 @@ async def start_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
                             "正在沙箱里准备登录程序，稍候会自动给出授权链接")}
 
 
+def _pick_nested(data: dict, *keys: str) -> str:
+    """_pick 的一层嵌套版：厂商经常把 token 装在 body/data/profile 这类子对象里。
+
+    只往下一层，不再深递归：到那一层就够覆盖实际见过的形状，再深就只是在猜。
+    """
+    got = _pick(data, *keys)
+    if got:
+        return got
+    for val in data.values():
+        if isinstance(val, dict):
+            got = _pick(val, *keys)
+            if got:
+                return got
+    return ""
+
+
+async def _cli_dir_hint(run: RunCommand, ctx: dict, path: str) -> str:
+    """tokenPath 没读出东西时，把那个目录里有什么文件名如实列出来（只列名字）。
+
+    这一类配置最难查的地方是「厂商到底把登录态写在哪个文件」，让人自己去工作间里翻
+    不如直接把候选摆出来：不然用户会对着「没读到 token」反复改三版配置还在猜。
+    """
+    raw = (path or "").strip()
+    if "/" not in raw:
+        return ""
+    parent = raw.rsplit("/", 1)[0]
+    shown = f'"$HOME"{parent[1:]}' if raw.startswith("~/") else _q(parent)
+    try:
+        listing = await _cli_run(run, f"{_cli_ctx_head(ctx)}; ls -1 {shown} 2>&1 | "
+                                      f"tail -n 20", "列出登录态目录")
+    except McpAuthError:
+        return ""  # 提示拿不到不该盖住真正的错
+    names = "、".join(ln.strip() for ln in (listing or "").splitlines() if ln.strip())
+    return f"；目录 {parent} 里现有：{names[:300]}" if names else ""
+
+
 async def _cli_tokens(run: RunCommand, ctx: dict) -> dict:
     """把沙箱里的登录态取回来，标准化成 token 响应形状（存进平台凭证库）。
 
     取不到就报错而不是默默当成成功：这一类认证的意义就在这一步，跳过去会得到一条
     「弹窗说已认证、真正调用时始终 401」的连接，比直接报错难查得多。
+
+    报错时把「实际读到了什么」带上（看到的键名、目录里的文件、命令自己的报错），
+    因为这一环节几乎总是配置指错了地方，只说「没读到」等于让人回去盲改。
     """
     cmd = str(ctx.get("tokenCommand") or "").strip()
     path = str(ctx.get("tokenPath") or "").strip()
@@ -1144,21 +1183,31 @@ async def _cli_tokens(run: RunCommand, ctx: dict) -> dict:
                            "登录回来的凭证平台拿不到", code="MCP_AUTH_BAD_TOKEN")
     data = _first_json(out)
     field = str(ctx.get("tokenField") or "").strip()
-    if data and field:
-        # 有的 CLI 把 token 埋在一个私有键里，声明 tokenField 后挑出来拼成标准形状
-        picked = _pick(data, field)
-        if picked:
-            data = {**data, "access_token": picked}
+    token = (_pick_nested(data, field) if field else "") or _pick_nested(data, *_KEYS_ACCESS)
+    if token:
+        return {**data, "access_token": token}
     if data:
-        return data
+        # 读回来一份 JSON 却没有通行证字段：几乎总是 tokenField 指错了名字，或者那个
+        # 文件只存元数据而真 token 在别处（厂商把登录态交给系统钥匙串时就是这样，
+        # dws 的 token.json 里就只有版本与时间）。把实际看到的键与同目录的文件一起带回去：
+        # 前者让人改对一个字段名，后者直接指出该改读哪个文件。
+        keys = "、".join(sorted(str(k) for k in data)[:12])
+        hint = await _cli_dir_hint(run, ctx, path) if path else ""
+        raise McpAuthError(f"CLI 已登录，但按声明的口读到的内容里没有通行证字段"
+                           f"（读到的键：{keys or '无'}）{hint}。若这些都不是 token，说明这"
+                           "个文件只是元数据：请把 tokenPath 指到真正存 token 的文件，或改用 "
+                           "tokenCommand 让 CLI 把 token 打到输出上",
+                           code="MCP_AUTH_BAD_TOKEN")
     # 只命令口允许「整行就是个 token」；读文件时拿不到 JSON 基本等于读错了路径
     # （cat 的报错也在 2>&1 里），不当 token 存，否则会把一串报错存进凭证库
     line = next((ln.strip() for ln in reversed((out or "").splitlines()) if ln.strip()), "") \
         if cmd else ""
     if not line:
-        raise McpAuthError("CLI 已登录，但按声明的口没读到 token：请检查认证配置里的 "
-                           "tokenCommand（要能把 token 打到标准输出）或 tokenPath",
-                           code="MCP_AUTH_BAD_TOKEN")
+        detail = _cli_tail(out) or "（没有读到任何输出）"
+        hint = await _cli_dir_hint(run, ctx, path) if path else ""
+        raise McpAuthError(f"CLI 已登录，但按声明的口没读到 token：{detail}{hint}；"
+                           "请修正认证配置里的 tokenCommand（要能把 token 打到标准输出）"
+                           "或 tokenPath", code="MCP_AUTH_BAD_TOKEN")
     return {"access_token": line}
 
 

@@ -30,7 +30,7 @@ export interface AclRowButtonOptions {
   /** 二次确认：给文案（或返回文案）就先用确认框拦一下，危险操作必须给 */
   confirm?: ((row: any) => string) | string;
   danger?: boolean;
-  disabled?: boolean | ((row: any) => boolean);
+  disabled?: ((row: any) => boolean) | boolean;
   /** 图标组件（@ant-design/icons-vue 的组件，不是 iconify 字符串） */
   icon?: any;
   /** 点击回调：这里给的是整行对象，不是 fast-crud 的 { row, index } 包装 */
@@ -43,6 +43,11 @@ export interface AclRowButtonOptions {
   /** 悬停说明：用原生 title 属性，不额外套 tooltip（按钮排在一格里） */
   title?: string;
   type?: 'default' | 'link' | 'primary' | 'text';
+  /**
+   * 这一行用得上吗（与权限无关的显隐，如「无需认证」的连接没有可认证的按钮）。
+   * 不给就只看权限；按钮摆在行上本来就是按行决策的，多一层判定不绕。
+   */
+  when?: (row: any) => boolean;
 }
 
 export function aclRowButton(
@@ -61,6 +66,7 @@ export function aclRowButton(
     text,
     title,
     type = 'link',
+    when,
   } = options;
 
   async function fire(row: any, scope?: AclRowScope) {
@@ -79,22 +85,31 @@ export function aclRowButton(
 
   return {
     order,
-    // 行级显隐：compute 每行算一次，别人拿不到的行直接没这个按钮
-    show: compute(({ row }: any) => show && canAction(row, action)),
+    // 行级显隐：compute 每行算一次，别人拿不到的行、这一行用不上的按钮都不出现
+    show: compute(
+      ({ row }: any) =>
+        show && canAction(row, action) && (when ? when(row) : true),
+    ),
     render(scope: AclRowScope) {
       const row = scope?.row;
       const isDisabled =
-        typeof disabled === 'function' ? Boolean(disabled(row)) : Boolean(disabled);
+        typeof disabled === 'function'
+          ? Boolean(disabled(row))
+          : Boolean(disabled);
       // title 不在 antd Button 的 props 声明里，用展开传过去，避免 JSX 属性类型报错
       const extra: Record<string, any> = title ? { title } : {};
       return (
         <a-button
           danger={danger}
           disabled={isDisabled}
+          onClick={() => void fire(row, scope)}
           size={size}
           type={type}
-          v-slots={icon ? { default: () => text, icon: () => h(icon) } : { default: () => text }}
-          onClick={() => void fire(row, scope)}
+          v-slots={
+            icon
+              ? { default: () => text, icon: () => h(icon) }
+              : { default: () => text }
+          }
           {...extra}
         />
       );
