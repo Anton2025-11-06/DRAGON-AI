@@ -41,6 +41,13 @@ const authDeclared = compute(
 const STDIO_UNSUPPORTED_AUTH = new Set(['DEVICE', 'OAUTH']);
 
 /**
+ * CLI 托管这一类在本页做不了需要真建连的事：它的登录态只能在沙箱里产生（执行通道
+ * 只在 service_harness 那边），而没走完那次登录就没有 token，本页的探测与拉工具清单
+ * 必然失败。拿一个注定红的按钮摆在行上，只会让人反复改本来没写错的配置。
+ */
+const cliHosted = (row: any) => row?.authType === 'CLI';
+
+/**
  * 认证配置的示例与说明，按「认证方式」各留一份。
  *
  * 原来一个 placeholder 把四种方式的示例全堆在一起，用户选了 CLI 还得自己在几段文字里
@@ -640,7 +647,9 @@ export default function createCrudOptions(
             order: 2,
             show: hasPermission('workflow:mcp:test-external'),
             text: '测试连接',
-            title: '测试MCP连接',
+            // 与「连接认证」同口径：CLI 托管在本页测不了，只能去深度探索页现场验证
+            disabled: cliHosted,
+            title: '测试MCP连接（CLI 托管请去深度探索页现场验证）',
             onClick: (row) => void testConnection(row),
           }),
           connectAuth: aclRowButton({
@@ -652,7 +661,7 @@ export default function createCrudOptions(
             // 无需认证的连接没任何东西可认证，按钮摆着只会让人自问是不是漏了一步
             when: (row: any) => !!row?.authType && row.authType !== 'NONE',
             // CLI 托管在本页连不上：登录命令要有沙箱可跑，而执行通道只在 service_harness 那边
-            disabled: (row: any) => row?.authType === 'CLI',
+            disabled: cliHosted,
             title:
               '按该连接声明的认证方式完成扫码/填凭证（CLI 托管请去深度探索页现场认证）',
             onClick: (row) => openAuthModal?.(row),
@@ -663,7 +672,9 @@ export default function createCrudOptions(
             order: 3,
             show: hasPermission('workflow:mcp:toolList'),
             text: '查看工具',
-            title: '查看MCP工具',
+            // 拉清单同样是现场建连，与「测试连接」同一个坑，也就同一条置灰规则
+            disabled: cliHosted,
+            title: '查看MCP工具（CLI 托管请去深度探索页现场认证后查看）',
             onClick: (row) => openToolsModal?.(row),
           }),
           grant: aclRowButton({
