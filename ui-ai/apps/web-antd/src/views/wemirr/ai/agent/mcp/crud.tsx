@@ -29,6 +29,7 @@ const AUTH_TYPES = [
   { color: 'blue', label: '静态凭证', value: 'STATIC' },
   { color: 'purple', label: 'OAuth 跳转', value: 'OAUTH' },
   { color: 'orange', label: '设备码授权', value: 'DEVICE' },
+  { color: 'cyan', label: 'CLI 托管登录', value: 'CLI' },
 ];
 
 /** 声明了认证方式才需要填认证那一块（NONE 时整块收起，比灰着好读） */
@@ -367,7 +368,8 @@ export default function createCrudOptions(
             col: { span: 12 },
             helper:
               'OAuth/设备码的取值不填在这里：保存后点行上的「连接认证」完成扫码/登录，' +
-              '平台缓存 token 并在到期前自动续期',
+              '平台缓存 token 并在到期前自动续期；CLI 托管的登录命令要跑在沙箱里，' +
+              '只能到深度探索页现场发起',
           },
           column: { width: 110 },
         },
@@ -382,7 +384,7 @@ export default function createCrudOptions(
           }),
           addForm: { value: 'SHARED' },
           form: {
-            // 扫码登进去的是个人身份，后端对 OAUTH/DEVICE 强制 USER，这里只让静态凭证选
+            // 扫码登进去的是个人身份，后端对 OAUTH/DEVICE/CLI 强制 USER，这里只让静态凭证选
             show: compute(
               ({ form }: any) => form?.authType === 'STATIC',
             ) as unknown as boolean,
@@ -400,11 +402,20 @@ export default function createCrudOptions(
             component: {
               placeholder:
                 '静态凭证: {"fields":[{"key":"API_KEY"}],"headers":{"Authorization":{"field":"API_KEY","prefix":"Bearer "}}}\n' +
-                'OAuth/设备码: 留空即可（自动发现），只有端点特殊时才填 {"issuer":"...","tokenUrl":"..."}',
+                'OAuth/设备码: 留空即可（自动发现），只有端点特殊时才填 {"issuer":"...","tokenUrl":"..."}\n' +
+                '非标 IdP: {"pkce":false,"tokenBody":"json","paramAliases":{"grant_type":"grantType"},"authorizeParams":{"prompt":"consent"}}\n' +
+                'CLI 托管: {"installCommand":"npm i -g xxx-cli","checkCommand":"command -v xxx",' +
+                '"loginCommand":"xxx auth login --device -y","statusCommand":"xxx auth status --format json",' +
+                '"statusMatchJson":{"authenticated":true},"env":{"XXX_CONFIG_DIR":"/root/.xxx"},' +
+                '"tokenPath":"~/.xxx/token.json","tokenField":"accessToken","authUrlDomain":"login.xxx.com"}',
               rows: 5,
             },
             helper:
-              '静态凭证必填 fields 与 headers/query；clientSecret 属于机密，下发时会被剔掉，重新填一次才生效',
+              '静态凭证必填 fields 与 headers/query；CLI 托管必填 loginCommand/statusCommand/' +
+              '登录判据/token 取回口（tokenCommand 或 tokenPath）。CLI 的登录命令得选不依赖本机' +
+              '回调的形态（沙箱里的 127.0.0.1 不是用户浏览器那台，拿 loopback 接 code 天生跑不通，' +
+              'dws 用 --device）。clientSecret 与 env 里的机密值属于机密，下发时脱敏，' +
+              '没改动就别重填',
             rules: [jsonRule('认证配置')],
             show: authDeclared,
           },
@@ -536,7 +547,10 @@ export default function createCrudOptions(
             icon: SafetyCertificateOutlined,
             order: 2.5,
             text: '连接认证',
-            title: '按该连接声明的认证方式完成扫码/填凭证',
+            // CLI 托管在本页连不上：登录命令要有沙箱可跑，而执行通道只在 service_harness 那边
+            disabled: (row: any) => row?.authType === 'CLI',
+            title:
+              '按该连接声明的认证方式完成扫码/填凭证（CLI 托管不支持在这里发起，请到深度探索页现场认证）',
             onClick: (row) => openAuthModal?.(row),
           }),
           viewTools: aclRowButton({

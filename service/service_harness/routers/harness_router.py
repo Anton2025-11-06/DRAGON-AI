@@ -356,3 +356,48 @@ async def harness_sandbox_download(request: Request, path: str = sandbox_file_se
     )
 
 
+# ==================== MCP CLI 托管认证（第 5 类：登录命令只能跑在沙箱里） ====================
+# 这类连接器（workbuddy 的 dingtalk 同款）不给 MCP 配置、只给一条 npm 装的登录命令，
+# 登录态存在执行那台机器的 CLI 目录里。只有本进程有可用的沙箱（enable_workspace_manager），
+# 所以发起/轮询两个口挂在 /api/harness 下，并把沙箱执行器注给 service_workflow 的 mcp_auth；
+# /api/workflow/mcp-auth/{id}/connect 会对这一类直接拒提（那边的进程里没沙箱可跑）。
+
+mcp_cli_router = APIRouter(prefix="/mcp-auth", tags=["深度探索-MCP认证(CLI)"])
+
+
+@mcp_cli_router.post("/{mcp_id}/connect", summary="发起 CLI 托管认证（沙箱内后台登录）")
+async def harness_mcp_cli_connect(request: Request, mcp_id: int, session_id: str = ""):
+    """在本人沙箱里后台拉起装包 + 登录，回 stage/scanHint。
+
+    授权链接不在这一份回执里：那一刻 CLI 还没打印，只有 poll 从日志里抓得到（所以
+    前端弹一个先转圈、链接到了再变可点的框，而不是一次性展示完整表单）。
+    """
+    from service.service_workflow.services.mcp_service import McpServerService
+
+    login_user = await get_login_user(request)
+    try:
+        async with sandbox_file_service.command_channel(login_user, session_id or None) as run:
+            data = await McpServerService.connect_cli(login_user, mcp_id, run)
+        return ApiResponse.success(data=data)
+    except (sandbox_file_service.HarnessSandboxError, ValueError) as e:
+        return ApiResponse.error(400, str(e))
+
+
+@mcp_cli_router.post("/{mcp_id}/poll", summary="轮询 CLI 托管认证结果（成了则收回 token）")
+async def harness_mcp_cli_poll(request: Request, mcp_id: int, session_id: str = ""):
+    """一次往返拿回三份料：状态命令输出、登录日志尾部、登录进程是否已退出。
+
+    检测到登录成功时顺带把 token 读回平台（写 tb_mcp_credential）：worker 侧建连只能用
+    库里那份，沙箱里的 CLI 私有文件对它是不可见的。
+    """
+    from service.service_workflow.services.mcp_service import McpServerService
+
+    login_user = await get_login_user(request)
+    try:
+        async with sandbox_file_service.command_channel(login_user, session_id or None) as run:
+            data = await McpServerService.poll_cli(login_user, mcp_id, run)
+        return ApiResponse.success(data=data)
+    except (sandbox_file_service.HarnessSandboxError, ValueError) as e:
+        return ApiResponse.error(400, str(e))
+
+

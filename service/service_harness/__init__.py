@@ -1,7 +1,8 @@
 from common.common_app.bootstrap import create_app
 from common.common_constants.constant import SERVICE_HARNESS, SERVICE_HARNESS_PORT
 from service.service_harness.routers.harness_router import (
-    chat_router, models_router, options_router, orch_agents_router,
+    chat_router, mcp_cli_router, models_router, options_router,
+    orch_agents_router,
     router as session_router,
     sandbox_router, trace_router,
 )
@@ -29,12 +30,15 @@ from service.service_harness.services import harness_settings
 #   但沙箱文件浏览需 attach 沙箱，故与 worker 各建一份进程级 manager 单例
 #   （enable_workspace_manager），本进程因此会 import agentscope 的 workspace 相关
 # - on_ready 装 opensandbox/agentscope 两段配置（worker 读同一段，两侧口径一致）
+# - /mcp-auth/{id}/connect|poll：MCP 第 5 类「CLI 托管认证」的入口。这类连接器的登录
+#   命令必须在沙箱里跑，而沙箱只有本进程管得到，故业务在 service_workflow.mcp_auth、
+#   执行通道由这里注入（依赖方向仍是 harness → workflow）
 app = create_app(
     service_name=SERVICE_HARNESS,
     default_port=SERVICE_HARNESS_PORT,
     routers=[session_router, chat_router, models_router, options_router,
              orch_agents_router,
-             sandbox_router, orch_agent_router, orch_team_router,
+             sandbox_router, mcp_cli_router, orch_agent_router, orch_team_router,
              orch_goal_router, orch_sop_router, trace_router],
     enable_arq_harness_redis=True,
     enable_workspace_manager=True,

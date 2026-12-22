@@ -1,13 +1,15 @@
 <script lang="ts" setup>
 /**
- * MCP 现场连接认证弹窗：把「四种认证方式」的差异全吃在一个组件里。
+ * MCP 现场连接认证弹窗：把「五种认证方式」的差异全吃在一个组件里。
  *
  * 调用方只给 mcpId，弹窗自己问后端「这条连接要怎么认证」（connect 回 mode），
- * 然后按方式呈现三种完全不同的交互：
+ * 然后按方式呈现四种完全不同的交互：
  * - STATIC：按 auth_config.fields 渲染动态表单，值交给 /values 接口
  *   （SHARED 档写连接配置、USER 档写本人凭证，选哪档由后端按 auth_scope 判）；
  * - OAUTH：新窗口打开授权页 → 同源回跳页 postMessage + 轮询 status 双保险；
- * - DEVICE：展示 userCode + 打开扫码页 + 按服务端给的 interval 轮询。
+ * - DEVICE：展示 userCode + 打开扫码页 + 按服务端给的 interval 轮询；
+ * - CLI：登录命令跑在沙箱里，发起时链接还没打印出来，只能轮询把链接从输出里扫出来。
+ *   这一类只在深度探索页可用（cliAllowed）：管理页那个进程里没有沙箱，命令跑不了。
  *
  * 为什么 OAuth 要同时听 postMessage 又轮询：postMessage 只有回跳页能发，用户一旦
  * 换了浏览器标签、或回跳被插件拦掉，父页面就永远等不到 —— 那时轮询是唯一能把
@@ -28,14 +30,20 @@ import { copyToClipboard } from '#/utils/clipboard';
 import * as api from './api';
 
 interface Props {
+  /** 是否允许发起 CLI 托管认证：只应给有沙箱可跑命令的深度探索页 */
+  cliAllowed?: boolean;
   mcpId?: null | number;
   mcpName?: string;
   open: boolean;
+  /** 当前会话 id：CLI 登录在该会话的沙箱里跑，留空则用本人默认工作区 */
+  sessionId?: string;
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  cliAllowed: false,
   mcpId: null,
   mcpName: '',
+  sessionId: '',
 });
 
 const emit = defineEmits<{
@@ -48,10 +56,11 @@ const emit = defineEmits<{
 
 /**
  * none-该连接不需要认证 / form-填静态凭证 / oauth-已给跳转链接 /
- * device-等扫码 / done-已认证 / failed-这一步没走通（带原因）
+ * device-等扫码 / cli-沙箱里登录后等链接 / done-已认证 /
+ * failed-这一步没走通（带原因）
  */
 type Phase =
-  'device' | 'done' | 'failed' | 'form' | 'loading' | 'none' | 'oauth';
+  'cli' | 'device' | 'done' | 'failed' | 'form' | 'loading' | 'none' | 'oauth';
 
 const phase = ref<Phase>('loading');
 const status = ref<Partial<McpAuthStatus>>({});
@@ -67,6 +76,9 @@ const verifyUri = ref('');
 const expiresIn = ref(0);
 const remain = ref(0);
 const pollNote = ref('');
+// CLI 专用的两份进度：沙箱里现在在哪个阶段、登录日志尾部（只看进度不当判据）
+const cliStage = ref('');
+const cliLog = ref('');
 
 let pollTimer: null | ReturnType<typeof setTimeout> = null;
 let tickTimer: null | ReturnType<typeof setInterval> = null;
@@ -134,15 +146,19 @@ function later(seconds: number) {
   pollTimer = setTimeout(() => void checkOnce(), Math.max(1, seconds) * 1000);
 }
 
-/** 每秒走一次设备码倒计时；到 0 就停手，把「重新发起」摆出来 */
+/** 每秒走一次授权会话倒计时（设备码/CLI 共用）；到 0 就停手，把「重新发起」摆出来 */
 function startTick() {
   if (tickTimer) clearInterval(tickTimer);
   tickTimer = setInterval(() => {
     if (remain.value > 0) remain.value -= 1;
     if (remain.value <= 0) {
+      // 先记下原本在哪个阶段：phase 一被置成 failed 就再也读不到 'cli' 了
+      const isCli = phase.value === 'cli';
       stopTimers();
       phase.value = 'failed';
-      errorText.value = '授权码已超时，请重新发起认证';
+      errorText.value = isCli
+        ? '沙箱登录会话已超时，请重新发起认证'
+        : '授权码已超时，请重新发起认证';
     }
   }, 1000);
 }
@@ -161,10 +177,35 @@ function finish(expiresAt?: null | number) {
   close();
 }
 
-/** 问一次结果：OAUTH/DEVICE 两条路都靠它推进（设备码还带回新的轮询节奏） */
+/** 问一次结果：OAUTH/DEVICE/CLI 三条路都靠它推进（设备码还带回新的轮询节奏） */
 async function checkOnce() {
   if (stopped || !props.mcpId) return;
   try {
+    if (phase.value === 'cli') {
+      // CLI 走 harness 的沙箱口：一次往返带回了链接、进度与结果（探成则后端顺手把
+      // token 收回凭证库，worker 建连只能用库里那份，不收回来说什么都是假的「已认证」）
+      const ret = await api.CliAuthPoll(props.mcpId, props.sessionId);
+      if (ret.authorized) {
+        finish(ret.expiresAt ?? null);
+        return;
+      }
+      authorizeUrl.value = ret.authUrl || authorizeUrl.value;
+      cliLog.value = ret.logTail || cliLog.value;
+      cliStage.value = ret.stage || cliStage.value;
+      pollNote.value = '';
+      if (ret.status === 'failed' || ret.status === 'none') {
+        stopTimers();
+        phase.value = 'failed';
+        errorText.value =
+          ret.message ||
+          (ret.status === 'none'
+            ? '沙箱里的登录会话已结束，请重新发起认证'
+            : '沙箱里的登录没有成功');
+        return;
+      }
+      later(ret.waitSeconds || 3);
+      return;
+    }
     const ret = await api.AuthPoll(props.mcpId);
     if (ret.authorized) {
       finish(ret.expiresAt ?? null);
@@ -206,6 +247,9 @@ async function start() {
   stopTimers();
   pollNote.value = '';
   errorText.value = '';
+  authorizeUrl.value = '';
+  cliStage.value = '';
+  cliLog.value = '';
   phase.value = 'loading';
   try {
     // 先问一句现在通没通：已认证的连接不该被再推去扫一次码（那会用一次新授权
@@ -218,6 +262,27 @@ async function start() {
     }
     if (st.authorized) {
       phase.value = 'done';
+      return;
+    }
+    if (st.authType === 'CLI') {
+      // 不能“先试一下 workflow 的 connect”：那边的进程没有沙箱，登录后果本就不能在这跑，
+      // 与其拿一句后端抛的 400 不如这里就说清去哪一页
+      if (!props.cliAllowed) {
+        phase.value = 'failed';
+        errorText.value =
+          'CLI 托管认证的登录命令要跑在沙箱里，请在深度探索页现场发起（本页不支持）';
+        return;
+      }
+      const cli = await api.CliAuthConnect(props.mcpId, props.sessionId);
+      status.value = { ...st, ...(cli as Partial<McpAuthStatus>) };
+      scanHint.value = cli.scanHint || '';
+      expiresIn.value = Number(cli.expiresIn || 0);
+      // 装包与登录串在一只后台进程里，此刻只能看到“已投递”，链接靠轮询从日志里抓
+      cliStage.value = 'installing';
+      phase.value = 'cli';
+      remain.value = expiresIn.value;
+      startTick();
+      later(2);
       return;
     }
     const ret = await api.AuthConnect(props.mcpId);
@@ -256,6 +321,13 @@ function openAuthorize() {
   window.open(authorizeUrl.value, 'mcp-oauth', 'width=760,height=720');
   // 弹窗被拦时用户还能看见链接；轮询无论如何都开起来，回不来 message 也能靠它收尾
   later(3);
+}
+
+/** CLI 的链接常常要到另一台设备上打开（沙箱是远端进程，自己弹不了浏览器），所以给复制 */
+async function copyAuthUrl() {
+  const ok = await copyToClipboard(authorizeUrl.value);
+  if (ok) message.success('授权链接已复制');
+  else message.warning('复制失败，请手动选中复制');
 }
 
 async function submitForm() {
@@ -464,6 +536,41 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
+      <!-- CLI 托管：链接要等沙箱里的登录命令打出来，所以先转着圈等，链接到了再变可点 -->
+      <template v-else-if="phase === 'cli'">
+        <a-alert
+          :message="
+            scanHint || '正在沙箱里准备登录程序，稍候会自动给出授权链接'
+          "
+          show-icon
+          type="info"
+        />
+        <div class="auth-tip">
+          <template v-if="authorizeUrl">
+            <a :href="authorizeUrl" rel="noopener" target="_blank">
+              打开授权页面
+            </a>
+            <a-button size="small" type="link" @click="copyAuthUrl">
+              复制链接
+            </a-button>
+          </template>
+          <span v-else>
+            {{
+              cliStage === 'waiting'
+                ? '沙箱里已开始等待授权，若未自动弹出页面请重新发起'
+                : '沙箱正在安装登录程序（npm 装包可能要一两分钟）……'
+            }}
+          </span>
+          <span v-if="remain > 0" class="auth-count">剩余 {{ remain }} 秒</span>
+        </div>
+        <div v-if="cliLog" class="auth-log">{{ cliLog }}</div>
+        <div v-if="pollNote" class="auth-note">{{ pollNote }}</div>
+        <div class="auth-actions">
+          <a-button @click="checkOnce">我已经登录了，立即检查</a-button>
+          <a-button @click="close">取消</a-button>
+        </div>
+      </template>
+
       <!-- 已认证：把到期时间摊开，顺手给「断开」，省得用户去管理页找 -->
       <template v-else-if="phase === 'done'">
         <a-alert
@@ -520,6 +627,20 @@ onBeforeUnmount(() => {
 
 .auth-count {
   color: #faad14;
+}
+
+/* 沙箱里登录命令的日志尾部：等装包时用户需要看到“真的在动”，但不当判据 */
+.auth-log {
+  padding: 8px 10px;
+  margin-top: 8px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #8c8c8c;
+  word-break: break-all;
+  white-space: pre-wrap;
+  background: #fafafa;
+  border-radius: 6px;
 }
 
 .auth-code {

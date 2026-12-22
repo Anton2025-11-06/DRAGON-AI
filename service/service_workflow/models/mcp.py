@@ -17,8 +17,8 @@ class McpServerSaveRequest(BaseModel):
     status: bool = True
     # ---- 连接认证（语义与取值见 service_workflow/services/mcp_auth.py 文件头）----
     # auth_type 为 None = 本次不动认证配置；auth_secret 只写不读（响应里没有这一项）
-    auth_type: Optional[str] = Field(None, description="认证方式 NONE/STATIC/OAUTH/DEVICE")
-    auth_config: Optional[dict] = Field(None, description="认证声明：表单字段与注入映射 / OAuth 端点覆盖")
+    auth_type: Optional[str] = Field(None, description="认证方式 NONE/STATIC/OAUTH/DEVICE/CLI")
+    auth_config: Optional[dict] = Field(None, description="认证声明：表单字段与注入映射 / OAuth 端点覆盖 / CLI 命令")
     auth_secret: Optional[dict] = Field(None, description="连接级共享凭证值（仅 STATIC+SHARED）")
     auth_scope: Optional[str] = Field(None, description="凭证归属 SHARED-连接级共用 / USER-每人一份")
 
@@ -73,5 +73,5 @@ class McpAuthDiscoverRequest(BaseModel):
     不该在用户只是填表时就发生。
     """
     url: Optional[str] = Field(None, max_length=500)
-    auth_type: str = Field("OAUTH", description="OAUTH/DEVICE（设备码要多探一个端点）")
+    auth_type: str = Field("OAUTH", description="OAUTH/DEVICE（设备码要多探一个端点；CLI 没有授权服务器可探）")
     auth_config: Optional[dict] = None

@@ -493,11 +493,16 @@ class McpServerService:
 
     @staticmethod
     def _validated_auth(type_: str, auth_type, auth_config: dict, auth_secret: dict,
-                        auth_scope: str, url: str = None, command: str = None) -> dict:
+                        auth_scope: str, url: str = None, command: str = None,
+                        old_cfg: dict = None) -> dict:
         """认证声明校验 + 转列值（新增/更新共用）。
 
-        STDIO 只允许静态凭证：OAUTH/DEVICE 的回调靠浏览器跳转，子进程连不上回跳地址，
-        配了也永远认证不完（不如在保存时就拒掉）。
+        STDIO 只允许静态凭证与 CLI 托管：OAUTH/DEVICE 的回调靠浏览器跳转，子进程连不上
+        回跳地址，配了也永远认证不完（不如在保存时就拒掉）。CLI 托管反而就是 STDIO
+        那一档的常见形态——厂商给一条登录命令 + 一个 stdio server，token 走环境变量注入。
+
+        old_cfg 是库里那份：auth_config 整份覆盖写，而 public_config 下发时会把 env 里的
+        机密值脱敏成 ***，不拿旧值补回，用户改个连接名就会把 DWS_CLIENT_SECRET 洗掉。
         """
         if auth_type is None:
             return {}
@@ -508,6 +513,12 @@ class McpServerService:
                                                                       mcp_auth.AUTH_DEVICE):
             raise ValueError("STDIO 连接不支持 OAuth/设备码认证（无浏览器回跳地址），"
                              "请改用静态凭证")
+        checked_env = checked["authConfig"].get("env")
+        old_env = (old_cfg or {}).get("env")
+        if isinstance(checked_env, dict) and isinstance(old_env, dict):
+            for k, v in checked_env.items():
+                if v == mcp_auth.ENV_MASK and old_env.get(k):
+                    checked_env[k] = old_env[k]
         # USER 档的值不进 auth_secret（它们进凭证表），此时 auth_secret 一律不写
         keep_secret = checked["authScope"] == mcp_auth.SCOPE_SHARED and bool(auth_secret)
         return {
@@ -550,7 +561,8 @@ class McpServerService:
                 final_url = url or row.url
                 auth = McpServerService._validated_auth(
                     final_type, auth_type, auth_config, auth_secret, auth_scope, final_url,
-                    command if command is not None else row.command)
+                    command if command is not None else row.command,
+                    old_cfg=mcp_auth.soft_loads(row.auth_config))
                 # auth_secret 为 None = 本次没改密钥（非创建人回写、或表单里没这一块）
                 if auth.get("auth_secret") is None:
                     auth.pop("auth_secret", None)
@@ -589,7 +601,7 @@ class McpServerService:
             await session.commit()
             return result.rowcount > 0
 
-    # ==================== 连接认证（静态凭证 / OAuth 跳转 / 设备码） ====================
+    # ==================== 连接认证（静态凭证 / OAuth 跳转 / 设备码 / CLI 托管） ====================
     @staticmethod
     async def auth_status(login_user: dict, id_: int) -> dict:
         """一台连接对「当前用户」的认证状态（不含任何 token 原文）。"""
@@ -613,14 +625,48 @@ class McpServerService:
             return {"mode": "STATIC", **status}
         if type_ == mcp_auth.AUTH_DEVICE:
             return {"mode": "DEVICE", "authorized": False, **await mcp_auth.start_device(row, user_id)}
+        if type_ == mcp_auth.AUTH_CLI:
+            # 这一类的登录命令要跑在沙箱里，而沙箱只在 service_harness 那边，
+            # 所以它不在本入口的三种模式里；错误文案直接说清去哪一页（与前端弹窗同口径）
+            raise ValueError("CLI 托管认证的登录命令要跑在沙箱里，只能在深度探索页现场发起，"
+                             "管理页不支持（此处没有可执行命令的沙箱）")
         started = await mcp_auth.start_oauth(row, user_id, redirect_uri)
         return {"mode": "OAUTH", "authorized": False, **started}
+
+    @staticmethod
+    async def connect_cli(login_user: dict, id_: int, run) -> dict:
+        """发起一次 CLI 托管认证（只给 service_harness 的沙箱执行通道用）。
+
+        run 是「在当前用户沙箱里执行一条命令」的回调：本模块不 import harness（依赖
+        方向只能是 harness → workflow），执行能力由调用方注进来，这里只负责权限与分派。
+        """
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_CLI:
+            raise ValueError("该连接的认证方式不是 CLI 托管，请走 /api/workflow/mcp-auth 的现场认证")
+        return {"mode": "CLI", "authorized": False,
+                **await mcp_auth.start_cli(row, int(login_user.get("user_id") or 0), run)}
+
+    @staticmethod
+    async def poll_cli(login_user: dict, id_: int, run) -> dict:
+        """轮一次 CLI 托管认证的结果（登录后收回 token 的那一步在这里发生）。"""
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_CLI:
+            raise ValueError("该连接的认证方式不是 CLI 托管，请走 /api/workflow/mcp-auth 的轮询")
+        user_id = int(login_user.get("user_id") or 0)
+        result = await mcp_auth.poll_cli(row, user_id, run)
+        if result.get("authorized"):
+            # 与设备码同口径：拿到令牌顺手回一份完整状态，免得前端再追一次 status
+            result.update(await mcp_auth.auth_status(row, user_id))
+        return result
 
     @staticmethod
     async def poll_auth(login_user: dict, id_: int) -> dict:
         """轮一次认证结果（设备码靠它推状态；OAuth 弹窗回不来时作为兜底）。"""
         row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
         user_id = int(login_user.get("user_id") or 0)
+        if _norm_auth_type(row.auth_type) == mcp_auth.AUTH_CLI:
+            # 不报 400：列表页的轮询本来就只是问「现在通没通」，如实回状态就行
+            return await mcp_auth.auth_status(row, user_id)
         if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_DEVICE:
             return await mcp_auth.auth_status(row, user_id)
         result = await mcp_auth.poll_device(row, user_id)
@@ -686,6 +732,8 @@ class McpServerService:
 
         动态注册会在 IdP 那边留下一条 client 记录，不该在用户只是填表时就发生。
         """
+        if _norm_auth_type(auth_type) == mcp_auth.AUTH_CLI:
+            raise ValueError("CLI 托管认证没有授权服务器可探（登录命令跑在沙箱里）")
         return await mcp_auth.discover(url or "", auth_config or {},
                                        need_device=_norm_auth_type(auth_type) == mcp_auth.AUTH_DEVICE)
 
@@ -732,7 +780,7 @@ class McpServerService:
         auth = McpServerService._validated_auth(t, auth_type, auth_config or {},
                                                auth_values, auth_scope, url, command)
         real_type = auth.get("auth_type", mcp_auth.AUTH_NONE)
-        if real_type in (mcp_auth.AUTH_OAUTH, mcp_auth.AUTH_DEVICE):
+        if real_type in (mcp_auth.AUTH_OAUTH, mcp_auth.AUTH_DEVICE, mcp_auth.AUTH_CLI):
             return {"success": False, "serverName": name or "MCP Server", "toolCount": 0,
                     "responseTime": 0, "authRequired": True, "authCode": "MCP_AUTH_REQUIRED",
                     "errorMessage": f"{real_type} 认证需先保存连接并完成登录认证，再回来测试"

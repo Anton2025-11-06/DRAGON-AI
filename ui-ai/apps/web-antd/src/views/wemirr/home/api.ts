@@ -240,11 +240,12 @@ export interface PendingQuestion {
  *
  * authType 为 NONE / authorized 为 true 时不会出现在这里；expired 区分
  * 「从未扫过」与「扫过但登录态过期」（两种都能现场重认证）。
+ * CLI 托管那一份的登录命令要在沙箱里跑，只有本页能发起（管理页无执行通道）。
  */
 export interface HarnessMcpAuthPending {
   id: number;
   name: string;
-  /** NONE/STATIC/OAUTH/DEVICE（NONE 不会进这份清单） */
+  /** NONE/STATIC/OAUTH/DEVICE/CLI（NONE 不会进这份清单） */
   authType?: string;
   expired?: boolean;
   /** 后端原文（已说清卡在哪一步），直接当提醒文案用 */
@@ -535,7 +536,7 @@ export interface HarnessOptionItem {
   code?: string;
   /** MCP 连接类型（mcp 口返回：SSE/STDIO） */
   type?: string;
-  /** 认证方式（mcp 口返回：NONE/STATIC/OAUTH/DEVICE） */
+  /** 认证方式（mcp 口返回：NONE/STATIC/OAUTH/DEVICE/CLI） */
   authType?: string;
   /** 本人是否已认证（mcp 口返回，未认证的不能直接挂载） */
   authorized?: boolean;

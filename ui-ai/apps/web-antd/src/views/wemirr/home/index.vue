@@ -55,7 +55,7 @@ import MarkdownRenderer from '../ai/workflow/components/debug/MarkdownRenderer.v
 import * as api from './api';
 import ComposerEditor from './ComposerEditor.vue';
 
-/** MCP 现场连接认证弹窗（与管理页同一份，四种认证方式全吃在一个组件里） */
+/** MCP 现场连接认证弹窗（与管理页同一份，五种认证方式全吃在一个组件里） */
 const McpAuthModal = defineAsyncComponent(
   () => import('../ai/agent/mcp/AuthModal.vue'),
 );
@@ -3679,13 +3679,16 @@ export default defineComponent({
       :turn-id="traceModal.turnId"
     />
 
-    <!-- MCP 现场连接认证（与管理页同一个组件）：seq 变化即重建，不带上一条的残留状态 -->
+    <!-- MCP 现场连接认证（与管理页同一个组件）：seq 变化即重建，不带上一条的残留状态；
+         cliAllowed 只在本页给——CLI 托管的登录命令要跑在沙箱里，管理页没有执行通道 -->
     <McpAuthModal
       v-if="authModal.id"
       v-model:open="authModal.open"
       :key="authModal.seq"
+      :cli-allowed="true"
       :mcp-id="authModal.id"
       :mcp-name="authModal.name"
+      :session-id="sessionId ? String(sessionId) : ''"
       @success="onMcpAuthSuccess"
     />
   </div>

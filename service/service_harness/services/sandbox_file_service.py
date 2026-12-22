@@ -33,7 +33,7 @@ import posixpath
 import secrets
 import shlex
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Callable
 
 from common.common_log.log_init import log
 
@@ -150,6 +150,28 @@ def _chunk_text(chunk) -> str:
         if isinstance(text, str):
             parts.append(text)
     return "".join(parts)
+
+
+# ==================== 交给其它模块的命令通道（MCP CLI 托管认证） ====================
+
+
+@asynccontextmanager
+async def command_channel(login_user: dict, session_id=None) -> AsyncGenerator[Callable]:
+    """开一条「在当前用户沙箱里连续执行命令」的通道，回一个 run(command) 执行器。
+
+    为什么不是一个简单的 run(user, cmd) 函数：CLI 托管认证要在同一个沙箱里连跑
+    装包/登录/状态/取凭证好几条命令，逐条重新 attach 会把 reattach 抖动放大成
+    整轮失败，而且白付几次分钟级冷启动的价钱，所以给一个作用域内复用 entry 的执行器。
+
+    命令文本由调用方拼好（那是连接创建人在认证配置里声明的命令，不是终端用户输入），
+    失败一律抛 HarnessSandboxError，由路由层转 400。
+    """
+    async with _sandbox_entry(int(login_user.get("user_id") or 0), session_id) as entry:
+
+        async def run(command: str) -> str:
+            return await _run(entry, command)
+
+        yield run
 
 
 # ==================== 路径安全（全部相对 workdir） ====================

@@ -17,16 +17,32 @@
 - DEVICE 设备码：device_authorization_endpoint 换 device_code/user_code/verification_uri
          → 用户去扫码或另一台设备打开链接输码 → 轮询 token_endpoint 直到不再返回
          authorization_pending（beishujiang 一类）。
+- CLI    第五类 CLI 托管：厂商不给 MCP 配置、只给一条登录命令（npm 装的 CLI，如
+         dingtalk-workspace-cli 的 `dws auth login -y --no-browser`），登录态落在那台
+         机器的 CLI 私有目录里。平台照样不碰 code，只做「沙箱内后台跑登录命令 →
+         从输出里抠授权链接 → 轮询状态命令 → 把 token 收回凭证库」。执行通道只有
+         harness 的沙箱有，所以这一类的认证口挂在 service_harness，只能从深度探索页
+         现场发起，MCP 列表页不支持（那边根本没有可执行命令的沙箱）。
 
 凭证归属（tb_mcp_server.auth_scope）：
 - SHARED 全平台共用一份（owner 在管理页填一次），静态凭证的默认；值存 auth_secret，
   绝不出现在任何响应体里。
-- USER   每人一份（谁用谁认证），OAuth/设备码固定如此——扫码登进去的是个人身份，
+- USER   每人一份（谁用谁认证），OAuth/设备码/CLI 固定如此——扫码登进去的是个人身份，
   拿别人的 token 越权是事故。静态凭证也可选这档。
 
 USER 档静态凭证的存放约定：值整份 JSON 存进 tb_mcp_credential.access_token，并用
 auth_type='STATIC' 标记。不另开列是因为这批值没有过期语义（不带 TTL、不参与续期），
 多一列只会让「哪份是 token、哪份是字段值」在库里变得难以分辨。
+
+OAUTH 遇到非标 IdP 时的四个口子（钉钉一类：端点没有 .well-known，参数名与编码方式
+全是厂商自己的），都开在 auth_config 上，标准 OAuth 一个都不填、行为不变：
+- pkce=false          授权跳转不拼 code_challenge/code_challenge_method（有的厂商直接拒）；
+- tokenBody="json"    换 token 用 JSON 请求体而不是 OAuth 规范的表单编码；
+- paramAliases        出站参数改名，如 {"grant_type":"grantType","client_id":"clientId"}；
+- authorizeParams     往授权跳转追加厂商私有参数，如 {"prompt":"consent"}；
+- resource=false      不发 RFC8707 的 resource 参数（厂商不认，带上会报参数非法）。
+入站方向不靠配置：响应体同时认 snake_case 与 camelCase（见 _KEYS_*），钉钉回
+accessToken/expireIn 也能落库。
 
 并发与失效口径：
 - 本服务每次 MCP 调用都是现场建连（见 mcp_service 文件头），所以「注入」只发生在
@@ -41,10 +57,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
+import shlex
 import time
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -61,7 +79,8 @@ AUTH_NONE = "NONE"
 AUTH_STATIC = "STATIC"
 AUTH_OAUTH = "OAUTH"
 AUTH_DEVICE = "DEVICE"
-AUTH_TYPES = (AUTH_NONE, AUTH_STATIC, AUTH_OAUTH, AUTH_DEVICE)
+AUTH_CLI = "CLI"
+AUTH_TYPES = (AUTH_NONE, AUTH_STATIC, AUTH_OAUTH, AUTH_DEVICE, AUTH_CLI)
 
 SCOPE_SHARED = "SHARED"
 SCOPE_USER = "USER"
@@ -77,6 +96,18 @@ _REFRESH_SKEW = 60
 _STATE_TTL = 600
 # 设备码轮询会话存活时间：设备码本身一般 15 分钟作废，取同量级上限
 _DEVICE_TTL = 900
+# CLI 托管授权会话存活时间：沙箱内 npm 装包 + 用户扫码，比设备码更慢，同样给 15 分钟
+_CLI_TTL = 900
+# 沙箱里跑 CLI 前额外补的 PATH：npm -i -g 的 bin 目录在不同基础镜像里位置不一致，
+# 非登录 shell（nohup sh 起的）常常拿不到它，不补就会出现「命令写对了却 command not found」
+_CLI_PATH_EXTRA = "/usr/local/bin:/usr/bin:/usr/local/npm/bin:/root/.npm-global/bin"
+# 一次探针最多读回多少字节（日志可能刷得很长，读多了白占沙箱往返的带宽）
+_CLI_PROBE_TAIL = 4000
+# CLI 的 env 声明里撞上这些词的键名，下发前端时脱敏成 ENV_MASK（回写按库里旧值补回）：
+# DWS_CLIENT_SECRET 这类要能配，但 auth_config 是所有能看到这条连接的人都读得到的
+ENV_MASK = "***"
+_ENV_SECRET_RE = re.compile(r"SECRET|TOKEN|PASSWORD|CREDENTIAL|KEY", re.I)
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # 与 IdP 的握手超时（发现/注册/换 token 都是单次小请求，不该拖住页面）
 _HTTP_TIMEOUT = 10.0
 # PKCE 方法：只支持 S256 就够（MCP 规范强制 PKCE，plain 已废弃）
@@ -86,6 +117,7 @@ _DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 # Redis 键前缀（与 common_constants.constant 的 PREFIX_* 同一命名风格）
 _PREFIX_STATE = "mcp:oauth:state:"
 _PREFIX_DEVICE = "mcp:device:pending:"
+_PREFIX_CLI = "mcp:cli:pending:"
 
 
 def _norm_auth(type_: Any) -> str:
@@ -149,7 +181,7 @@ def validate_auth_config(auth_type: str, auth_config: Optional[dict],
     """
     type_ = _norm_auth(auth_type)
     scope = str(auth_scope or SCOPE_SHARED).strip().upper() or SCOPE_SHARED
-    if type_ in (AUTH_OAUTH, AUTH_DEVICE):
+    if type_ in (AUTH_OAUTH, AUTH_DEVICE, AUTH_CLI):
         # 扫码登进去的是个人身份，绝不能退化成全平台共用一份 token
         scope = SCOPE_USER
     elif scope not in (SCOPE_SHARED, SCOPE_USER):
@@ -181,6 +213,47 @@ def validate_auth_config(auth_type: str, auth_config: Optional[dict],
                 if field and field not in keys:
                     raise McpAuthError(f"{where}.{name} 引用的字段 {field!r} 不在 fields 声明里")
         return {"authType": AUTH_STATIC, "authConfig": cfg, "authScope": scope}
+    if type_ == AUTH_CLI:
+        # 命令声明只收字符串：拼进沙箱脚本的东西一旦是 dict/list，落盘就是一行坏 shell
+        for key in ("authUrlDomain", "checkCommand", "installCommand", "loginCommand",
+                    "pathExtra", "scanHint", "statusCommand", "tokenCommand",
+                    "tokenField", "tokenPath"):
+            if cfg.get(key) is not None and not isinstance(cfg.get(key), str):
+                raise McpAuthError(f"CLI 认证声明的 {key} 必须是字符串命令或文案")
+        # env 是要 export 进 shell 的，键名必须像个变量名（值只收标量，dict/list 一落
+        # 脚本就是坏 shell）；名字宽进严出，靠正则挡掉「键名里藏分号」这种拼接口子
+        env = cfg.get("env")
+        if env is not None:
+            if not isinstance(env, dict) or len(env) > 20:
+                raise McpAuthError("CLI 认证声明的 env 必须是不超过 20 项的 JSON 对象")
+            for name, value in env.items():
+                if not _ENV_NAME_RE.fullmatch(str(name)):
+                    raise McpAuthError(f"CLI 认证声明的环境变量名不合法: {name}")
+                if isinstance(value, bool) or not isinstance(value, (str, int, float)) \
+                        or len(str(value)) > 500:
+                    raise McpAuthError(
+                        f"CLI 认证声明的环境变量 {name} 的值要是不超过 500 字的标量")
+            cfg["env"] = {str(k): str(v) for k, v in env.items()}
+        if not str(cfg.get("loginCommand") or "").strip():
+            raise McpAuthError("CLI 托管认证必须声明登录命令（loginCommand）")
+        if not str(cfg.get("statusCommand") or "").strip():
+            raise McpAuthError("CLI 托管认证必须声明状态命令（statusCommand）：没有它判不了登录是否完成")
+        if cfg.get("statusMatchJson") is not None and not isinstance(cfg.get("statusMatchJson"), dict):
+            raise McpAuthError("CLI 认证声明的 statusMatchJson 必须是 JSON 对象")
+        pattern = str(cfg.get("statusMatch") or "").strip()
+        if pattern:
+            try:
+                re.compile(pattern)
+            except re.error as e:
+                raise McpAuthError(f"statusMatch 不是合法的正则：{e}") from e
+        elif not cfg.get("statusMatchJson"):
+            raise McpAuthError("CLI 托管认证要声明登录判据（statusMatch 正则 或 statusMatchJson 键值）")
+        # 取 token 的口是这一类能跑通的前提，不声明就只会在真正调用时莫名 401
+        if not str(cfg.get("tokenCommand") or "").strip() \
+                and not str(cfg.get("tokenPath") or "").strip():
+            raise McpAuthError("CLI 托管认证还要声明取 token 的口（tokenCommand 或 tokenPath）："
+                               "登录态在沙箱里，而 MCP 建连在 worker 进程，不把 token 收回平台就用不上")
+        return {"authType": AUTH_CLI, "authConfig": cfg, "authScope": SCOPE_USER}
     # OAuth / 设备码：既不能发现也不能手填的配置，存进去只会在认证时报一个看不懂的错
     if not has_url and not str(cfg.get("issuer") or "").strip():
         raise McpAuthError(f"{type_} 认证需要连接地址（用于发现授权服务器）或手填 issuer")
@@ -195,13 +268,40 @@ def _now() -> datetime:
     return datetime.now()
 
 
-def _expiry(payload: dict, key: str) -> Optional[datetime]:
-    """token 响应里的 expires_in（秒）→ 绝对到期时刻；缺字段按不过期存。"""
-    try:
-        secs = int(payload.get(key) or 0)
-    except (TypeError, ValueError):
-        secs = 0
-    return _now() + timedelta(seconds=secs) if secs > 0 else None
+def _pick(payload: dict, *keys: str) -> str:
+    """按候选键名取第一个非空值（标准 OAuth 回 snake_case，钉钉一类回 camelCase）。"""
+    for key in keys:
+        raw = payload.get(key)
+        if raw in (None, ""):
+            continue
+        text = str(raw).strip()
+        if text:
+            return text
+    return ""
+
+
+# token 响应的字段别名：同一个含义在标准 OAuth 与厂商 API 里叫法不同，入站一律两套都认
+_KEYS_ACCESS = ("access_token", "accessToken")
+_KEYS_REFRESH = ("refresh_token", "refreshToken")
+_KEYS_EXPIRES = ("expires_in", "expireIn", "expiresIn")
+_KEYS_REFRESH_EXPIRES = ("refresh_expires_in", "refreshExpiresIn", "refreshExpireIn")
+_KEYS_TOKEN_TYPE = ("token_type", "tokenType")
+
+
+def _expiry(payload: dict, *keys: str) -> Optional[datetime]:
+    """token 响应里的有效期（秒）→ 绝对到期时刻；缺字段按不过期存。
+
+    多候选键：钉钉的 userAccessToken 回的是 expireIn，只认 expires_in 会把它当成
+    长期有效存下来，于是直到建连拿 401 才发现 token 早过期了（最难查的那种）。
+    """
+    for key in keys:
+        try:
+            secs = int(payload.get(key) or 0)
+        except (TypeError, ValueError):
+            secs = 0
+        if secs > 0:
+            return _now() + timedelta(seconds=secs)
+    return None
 
 
 def _ts(value: Optional[datetime]) -> Optional[int]:
@@ -221,15 +321,17 @@ async def save_credential(mcp_id: int, user_id: int, *, auth_type: str, payload:
                           client_id: str = "", issuer: str = "") -> McpCredential:
     """写入/覆盖一个用户的凭证（(mcp_id,user_id) 唯一，有则改）。
 
-    payload 是 token 端点的原始响应：只认标准字段（access_token/refresh_token/
-    expires_in/refresh_expires_in/token_type/scope），厂商私有的附加字段一律丢弃。
+    payload 是 token 端点的原始响应（或 CLI 取回来的等价 JSON）：只认标准字段，
+    但同一个标准字段的两套命名都认（access_token/accessToken 一类，见 _KEYS_*），
+    厂商私有的其它附加字段仍然丢弃。不靠配置映射是因为这些叫法差异就那么几个，
+    写成可配项反而让每个连接都要往 auth_config 里填一遍。
     refresh_token 缺省时**保留旧值**：不少 IdP 续期时不下发新的 refresh_token，
     直接覆盖会把续期能力弄没（下一次就彻底要重连）。
     """
-    access = str(payload.get("access_token") or "").strip()
+    access = _pick(payload, *_KEYS_ACCESS)
     if not access:
         raise McpAuthError("授权服务器没有返回 access_token", code="MCP_AUTH_BAD_TOKEN")
-    scope = str(payload.get("scope") or "").strip()[:500] or None
+    scope = _pick(payload, "scope")[:500] or None
     async with mysql_client.get_session() as session:
         row = (await session.execute(
             select(McpCredential).where(McpCredential.mcp_id == mcp_id,
@@ -240,11 +342,11 @@ async def save_credential(mcp_id: int, user_id: int, *, auth_type: str, payload:
             session.add(row)
         row.auth_type = auth_type
         row.access_token = access
-        row.token_type = (str(payload.get("token_type") or "").strip() or "Bearer")[:32]
+        row.token_type = (_pick(payload, *_KEYS_TOKEN_TYPE) or "Bearer")[:32]
         row.scope = scope
-        row.expires_at = _expiry(payload, "expires_in")
-        row.refresh_expires_at = _expiry(payload, "refresh_expires_in")
-        new_refresh = str(payload.get("refresh_token") or "").strip()
+        row.expires_at = _expiry(payload, *_KEYS_EXPIRES)
+        row.refresh_expires_at = _expiry(payload, *_KEYS_REFRESH_EXPIRES)
+        new_refresh = _pick(payload, *_KEYS_REFRESH)
         if new_refresh:
             row.refresh_token = new_refresh
         row.client_id = (client_id or row.client_id or "")[:255] or None
@@ -289,7 +391,7 @@ async def revoke_all(mcp_id: int, user_id: Optional[int] = None) -> int:
 
 
 async def _drop_pending(mcp_id: int, user_id: Optional[int] = None) -> None:
-    """作废 Redis 里的中间态（OAuth state / 设备码会话）。
+    """作废 Redis 里的中间态（OAuth state / 设备码会话 / CLI 登录会话）。
 
     state 键里没有 mcp_id（键名就是一串随机 state），只能整批扫一遍按值筛：这批键
     TTL 只有 10 分钟、量级是「正在扫码的人数」，扫不起事故。清失败只留短命垃圾键，
@@ -297,8 +399,12 @@ async def _drop_pending(mcp_id: int, user_id: Optional[int] = None) -> None:
     """
     try:
         redis = redis_client.client
-        pattern = f"{_PREFIX_DEVICE}{mcp_id}:{user_id if user_id is not None else '*'}"
-        gone: list = [key async for key in redis.scan_iter(match=pattern, count=200)]
+        suffix = f"{mcp_id}:{user_id if user_id is not None else '*'}"
+        gone: list = []
+        # 设备码与 CLI 的会话键都带 mcp_id:user_id，按同一规则一次扫掉
+        for prefix in (_PREFIX_DEVICE, _PREFIX_CLI):
+            gone += [key async for key in
+                     redis.scan_iter(match=f"{prefix}{suffix}", count=200)]
         async for key in redis.scan_iter(match=f"{_PREFIX_STATE}*", count=200):
             raw = await redis.get(key)
             if isinstance(raw, bytes):
@@ -534,24 +640,37 @@ async def start_oauth(row: McpServer, user_id: int, redirect_uri: str) -> dict:
     if not meta.get("pkceS256"):
         log.warning("mcp oauth server={} 不支持 S256，PKCE 可能失效", row.id)
     client_id = await ensure_client_id(meta, cfg, redirect_uri, row.id, user_id)
-    verifier, challenge = _pkce_pair()
+    # pkce=false 是显式关掉的口子（钉钉一类 authorize 端点见到 code_challenge 就报参数非法），
+    # 不填时仍按「服务器说了支持 S256 就带」的旧行为走
+    use_pkce = cfg.get("pkce") is not False and bool(meta.get("pkceS256"))
+    verifier, challenge = _pkce_pair() if use_pkce else ("", "")
     state = secrets.token_urlsafe(24)
     params = {
         "response_type": "code",
         "client_id": client_id,
         "redirect_uri": redirect_uri,
         "state": state,
-        "code_challenge": challenge,
-        "code_challenge_method": _PKCE_METHOD,
     }
+    if use_pkce:
+        params["code_challenge"] = challenge
+        params["code_challenge_method"] = _PKCE_METHOD
     scope = str(cfg.get("scopes") or meta.get("scopesSupported") or "").strip()
     if scope:
         params["scope"] = scope
-    resource = str(cfg.get("resource") or row.url or "").strip()
+    resource_cfg = cfg.get("resource")
+    resource = "" if resource_cfg is False else str(resource_cfg or row.url or "").strip()
     if resource:
         # RFC8707 resource indicator：MCP 授权规范要求带上，否则部分网关会发一个
-        # audience 不对的 token（换到 token 照样 401，是最难查的一种失败）
+        # audience 不对的 token（换到 token 照样 401，是最难查的一种失败）。
+        # 不认这一参数的厂商 IdP 用 auth_config.resource=false 关掉（与手填具体值区分开）
         params["resource"] = resource
+    extra = cfg.get("authorizeParams")
+    if isinstance(extra, dict):
+        # 厂商私有参数（钉钉的 prompt=consent 一类）：只补缺，不覆盖上面那几项标准的
+        for name, value in extra.items():
+            text = str(value or "").strip()
+            if name and text and str(name) not in params:
+                params[str(name)] = text
     authorize_url = f"{meta['authorizationEndpoint']}?{urlencode(params)}"
     await redis_client.set(_PREFIX_STATE + state, {
         "mcpId": row.id, "userId": user_id, "verifier": verifier,
@@ -588,7 +707,8 @@ async def complete_oauth(state: str, code: str) -> dict:
         "code_verifier": str(raw.get("verifier") or ""),
         "client_secret": str(cfg.get("clientSecret") or ""),
     }
-    tokens = await _post_token(token_url, payload, auth=_basic_auth(cfg, payload["client_id"]))
+    tokens = await _post_token(token_url, payload, auth=_basic_auth(cfg, payload["client_id"]),
+                               cfg=cfg)
     cred = await save_credential(row.id, int(raw.get("userId") or 0), auth_type=AUTH_OAUTH,
                                  payload=tokens, client_id=payload["client_id"],
                                  issuer=str(raw.get("issuer") or ""))
@@ -603,16 +723,40 @@ def _basic_auth(cfg: dict, client_id: str) -> Optional[tuple]:
     return (client_id, secret) if secret and client_id else None
 
 
-async def _post_token(url: str, payload: dict,
-                      auth: Optional[tuple] = None) -> dict:
-    """打 token_endpoint：表单编码（OAuth 规范要求，不是 JSON）。"""
+def _alias_params(payload: dict, aliases: Any) -> dict:
+    """按 paramAliases 改出站参数名（钉钉的 grantType/clientId 一类），空值照旧丢掉。
+
+    改名放在发送前最后一道，上游几个调用点始终按标准名写 payload：否则同一个
+    grant_type 会在代码里以两种拼写出现，续期那条路更容易漏改。
+    """
+    mapping = aliases if isinstance(aliases, dict) else {}
+    out: dict = {}
+    for key, value in payload.items():
+        if not value:
+            continue
+        out[str(mapping.get(key) or key)] = value
+    return out
+
+
+async def _post_token(url: str, payload: dict, auth: Optional[tuple] = None,
+                      cfg: Optional[dict] = None) -> dict:
+    """打 token_endpoint：默认表单编码（OAuth 规范要求，不是 JSON）。
+
+    非标 IdP 靠 cfg 改两处（钉钉的 userAccessToken 就是 JSON body + camelCase 参数名）：
+    tokenBody="json" 换编码方式，paramAliases 换参数名。响应体不需要配，
+    save_credential 两边命名都认。
+    """
     if not url:
         raise McpAuthError("缺少 token_endpoint，请在认证配置里手填 tokenUrl")
+    cfg = cfg or {}
+    body = _alias_params(payload, cfg.get("paramAliases"))
+    as_json = str(cfg.get("tokenBody") or "").strip().lower() == "json"
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT, follow_redirects=True,
                                      trust_env=False) as http:
-            r = await http.post(url, data={k: v for k, v in payload.items() if v}, auth=auth,
-                                headers={"Accept": "application/json"})
+            send = {"auth": auth, "headers": {"Accept": "application/json"}}
+            r = await http.post(url, json=body if as_json else None,
+                                data=None if as_json else body, **send)
     except httpx.HTTPError as e:
         raise McpAuthError(f"请求授权服务器失败：{type(e).__name__}: {e}") from e
     try:
@@ -717,14 +861,14 @@ async def poll_device(row: McpServer, user_id: int) -> dict:
         "client_id": ctx.get("clientId") or "", "client_secret": secret,
     }, auth=(ctx.get("clientId"), secret) if secret else None)
     error = str(tokens.get("error") or "")
-    if not error and tokens.get("access_token"):
+    if not error and _pick(tokens, *_KEYS_ACCESS):
         await redis_client.delete(_device_key(row.id, user_id))
         await save_credential(row.id, user_id, auth_type=AUTH_DEVICE, payload=tokens,
                               client_id=str(ctx.get("clientId") or ""),
                               issuer=str(ctx.get("issuer") or ""))
         log.info("mcp device auth done: id={} user={}", row.id, user_id)
         return {"status": "authorized", "authorized": True,
-                "expiresAt": _ts(_expiry(tokens, "expires_in"))}
+                "expiresAt": _ts(_expiry(tokens, *_KEYS_EXPIRES))}
     if error == "authorization_pending":
         return {"status": "pending", "authorized": False, "interval": interval}
     if error == "slow_down":
@@ -762,6 +906,307 @@ async def _poll_token(url: str, payload: dict, auth: Optional[tuple] = None) -> 
     return data
 
 
+# ==================== CLI 托管认证（第 5 类：登录命令跑在沙箱里） ====================
+# 形态取自 workbuddy 的连接器目录（cli.json 里的 init/auth/status/statusMatch/
+# authUrlDomain），差别只有一处、但是决定性的：workbuddy 把登录态留在本机 CLI 里就够
+# 了，而我们的 MCP 建连发生在 arq worker 进程，拿不到沙箱内那份文件——所以这里必须
+# 多走一步「把 token 收回平台」。执行通道由调用方注入（service_harness 传沙箱 Bash），
+# 本模块不 import harness，避免 service_workflow 反向依赖。
+
+# 沙箱命令执行器：收一条 shell 命令，回 stdout 文本（失败抛异常）
+RunCommand = Callable[[str], Awaitable[str]]
+
+# 探针输出的分段标记（一次命令带回三份料，分隔串自己打，按位置切）
+_CLI_SEP_ST = "===MCPCLI_ST==="
+_CLI_SEP_LOG = "===MCPCLI_LOG==="
+_CLI_SEP_EXIT = "===MCPCLI_EXIT==="
+# 命令输出里的授权链接：截到空白/引号/尖括号为上，行尾的常见标点单独剔
+_CLI_URL_RE = re.compile(r"https?://[^\s'\"<>\]\[]+")
+
+
+def _q(value: str) -> str:
+    """shell 单参数引号（与 sandbox_file_service._q 同一招，这里不跨服务 import）。"""
+    return shlex.quote(value)
+
+
+def _cli_key(mcp_id: int, user_id: int) -> str:
+    return f"{_PREFIX_CLI}{mcp_id}:{user_id}"
+
+
+def _cli_path_extra(cfg: dict) -> str:
+    """跑 CLI 前额外补的 PATH：镜像里 npm -g 的 bin 目录位置不固定，写认证配置能盖。"""
+    return str(cfg.get("pathExtra") or "").strip() or _CLI_PATH_EXTRA
+
+
+def _cli_env(cfg: dict) -> dict:
+    """声明要导出的环境变量：沙箱里没有本机 keychain，认证目录（DWS_CONFIG_DIR）、
+    渠道码（DWS_CHANNEL）这类只能显式给，否则装好了、状态命令却读到另一个空配置目录。"""
+    raw = cfg.get("env")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if _ENV_NAME_RE.fullmatch(str(k))}
+
+
+def _cli_shell_head(path_extra: str, env: dict) -> str:
+    """执行环境前缀（补 PATH + 导出变量），不含结尾分隔符，由调用方接 "; "。
+
+    值一律引住、不做二次展开：不引的话用户写的 $PATH 会在 export 那一刻就被洗掉；
+    只有 ~ 开头按路径处理（交给沙箱 shell 展开 $HOME），与 tokenPath 同一口径。
+    """
+    lines = [f"export PATH={_q(path_extra)}:\"$PATH\""]
+    lines += [f"export {k}={_cli_home_path(env[k])}" for k in sorted(env)]
+    return "; ".join(lines)
+
+
+def _cli_ctx_head(ctx: dict) -> str:
+    """回放 start_cli 存进会话的执行环境，用于探针与取 token 的命令。
+
+    命令通道每条都是新 shell：启动脚本里 export 过的 PATH/env 不会带过来。不补就是
+    「登录确实成了、状态命令却 command not found」——判据永远对不上，最难查的那种。
+    """
+    path_extra = str(ctx.get("pathExtra") or "").strip() or _CLI_PATH_EXTRA
+    env = ctx.get("env")
+    return _cli_shell_head(path_extra, env if isinstance(env, dict) else {})
+
+
+async def _cli_run(run: RunCommand, command: str, label: str) -> str:
+    """跑一条沙箱命令：把执行通道的异常翻译成人话（沙箱挂了 ≠ 认证配错了）。"""
+    try:
+        return await run(command)
+    except McpAuthError:
+        raise
+    except Exception as e:  # noqa: BLE001  沙箱后端/传输异常的类型不归本模块定义
+        raise McpAuthError(f"沙箱里{label}失败：{str(e)[:200]}",
+                           code="MCP_AUTH_SANDBOX") from e
+
+
+def _cli_url(text: str, domain: str) -> str:
+    """从命令输出里抠授权链接：优先带声明域名的那条，否则取最后一条（与 workbuddy 同法）。"""
+    urls = [u.rstrip(".,;)") for u in _CLI_URL_RE.findall(text or "")]
+    if domain:
+        hit = [u for u in urls if domain.lower() in u.lower()]
+        if hit:
+            return hit[-1]
+    return urls[-1] if urls else ""
+
+
+def _first_json(text: str) -> dict:
+    """从一段输出里取第一个能解析成对象的 JSON（CLI 常把日志与 JSON 混着打）。"""
+    body = text or ""
+    start = body.find("{")
+    while start >= 0:
+        try:
+            data, _end = json.JSONDecoder().raw_decode(body[start:])
+        except ValueError:
+            start = body.find("{", start + 1)
+            continue
+        if isinstance(data, dict):
+            return data
+        start = body.find("{", start + 1)
+    return {}
+
+
+def _cli_status_matched(text: str, ctx: dict) -> bool:
+    """判「CLI 现在算不算已登录」：正则命中，或声明的每个键值都能在输出的 JSON 里对上。"""
+    pattern = str(ctx.get("statusMatch") or "").strip()
+    if pattern:
+        try:
+            return bool(re.search(pattern, text or ""))
+        except re.error:  # 保存时校验过，这里只库内旧数据可能撞上的重新编译失败
+            return pattern in (text or "")
+    want = ctx.get("statusMatchJson")
+    if isinstance(want, dict) and want:
+        data = _first_json(text)
+        return bool(data) and all(str(data.get(k)) == str(v) for k, v in want.items())
+    return False
+
+
+def _cli_home_path(path: str) -> str:
+    """~ 前缀 → 交给沙箱 shell 展开的 $HOME，其余一律引住（不放开拼接）。"""
+    raw = (path or "").strip()
+    if raw.startswith("~/"):
+        return '"$HOME"/' + _q(raw[2:])
+    return _q(raw)
+
+
+def _cli_tail(text: str) -> str:
+    """日志尾部摘要（只给用户看进度，不当判据）：最多两行、三百字。"""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return "\n".join(lines[-2:])[:300]
+
+
+def _cli_split(out: str) -> tuple:
+    """探针输出 → (状态命令输出, 日志尾部, 登录进程是否已退出)。"""
+    body = out or ""
+    status_text, log_text = body, ""
+    if _CLI_SEP_ST in status_text:
+        status_text = status_text.split(_CLI_SEP_ST, 1)[1]
+    if _CLI_SEP_LOG in status_text:
+        status_text, log_text = status_text.split(_CLI_SEP_LOG, 1)
+    exit_text = ""
+    if _CLI_SEP_EXIT in log_text:
+        log_text, exit_text = log_text.split(_CLI_SEP_EXIT, 1)
+    return status_text.strip(), log_text.strip(), "EXITED" in exit_text
+
+
+def _cli_launch_script(cfg: dict) -> str:
+    """拼后台脚本：[补 PATH] → [按需装包] → [跑登录命令]。
+
+    装包与登录串在同一只后台进程里，是因为两者都慢（npm -g 动辄一两分钟，登录要等人
+    扫码），放到请求里同步等只会先把前端超时拖出来。命令按 Linux 写法声明（沙箱内
+    没有 win32 那一分支），workbuddy 同款配置搬到这边取 win32 那条去掉 .cmd 后缀。
+    """
+    lines = ["#!/bin/sh", _cli_shell_head(_cli_path_extra(cfg), _cli_env(cfg))]
+    install = str(cfg.get("installCommand") or "").strip()
+    check = str(cfg.get("checkCommand") or "").strip()
+    if install:
+        # 装了又装只是浪费一次 npm 往返：写了 check 就当探针，探不过才装
+        if check:
+            lines.append(f"( {check} ) >/dev/null 2>&1 || ( {install} )")
+        else:
+            lines.append(f"( {install} )")
+    lines.append(f"( {str(cfg.get('loginCommand') or '').strip()} )")
+    return "\n".join(lines) + "\n"
+
+
+async def start_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
+    """在沙箱里后台拉起一次 CLI 登录（登录命令是阻塞的，要等用户把码扫完）。
+
+    授权链接此刻还没被打出来，所以回执里没有 authorizeUrl，只有 stage —— 链接靠
+    poll_cli 从日志里捞（这也是这一类弹窗必须轮询、不能一次性展示的原因）。
+
+    登录命令必须选「不依赖本机回调」的形态（dws 是 --device，厂商 CLI 常叫 device /
+    no-browser+轮询）：沙箱里的 127.0.0.1 与用户浏览器的 127.0.0.1 不是同一台机器，
+    拿 loopback 回调接 code 的流程在这里天生跑不通——页面扫完码，回跳打到用户自己
+    的空端口上，沙箱里的 CLI 永远等不到。
+    """
+    cfg = _loads(row.auth_config, "auth_config")
+    if not str(cfg.get("loginCommand") or "").strip():
+        raise McpAuthError("该连接没有声明 CLI 登录命令（loginCommand），请让创建人补齐认证配置")
+    # 保存时已经校过，这里再守一道：库里的旧行或绕过校验写进来的配置，最迟在发起时
+    # 说清，而不是让人扫完码才发现下一环节跑不下去
+    if not str(cfg.get("statusCommand") or "").strip():
+        raise McpAuthError("该连接没有声明 CLI 状态命令（statusCommand），请让创建人补齐认证配置")
+    if not str(cfg.get("tokenCommand") or "").strip() \
+            and not str(cfg.get("tokenPath") or "").strip():
+        raise McpAuthError("该连接没有声明取 token 的口（tokenCommand 或 tokenPath），"
+                           "登录回来的凭证平台拿不到，请让创建人补齐认证配置")
+    try:
+        ttl = min(int(cfg.get("loginTimeout") or 0) or _CLI_TTL, _CLI_TTL)
+    except (TypeError, ValueError):
+        ttl = _CLI_TTL
+    base = f"/tmp/mcp-cli-{row.id}-{user_id}-{secrets.token_hex(8)}"
+    # 脚本经 base64 落盘再执行：base64 字母表里没有 shell 元字符，可以裸拼，免掉
+    # 「命令里再套一层引号」那种一碰空格就散的写法（登录命令里常常带参数）
+    b64 = base64.b64encode(_cli_launch_script(cfg).encode("utf-8")).decode("ascii")
+    await _cli_run(run, f"printf %s {b64} | base64 -d > {base}.sh", "写入登录脚本")
+    # & 把整条后台链甩出去，前台只 echo 一个 pid 与 STARTED：nohup + </dev/null 是必要的，
+    # 否则命令通道关闭 stdio 时会把刚拉起的登录进程一起带走
+    await _cli_run(run, f"nohup sh {base}.sh > {base}.log 2>&1 < /dev/null & "
+                        f"echo $! > {base}.pid; echo STARTED", "启动登录命令")
+    await redis_client.set(_cli_key(row.id, user_id), {
+        "base": base, "ttl": ttl,
+        # 执行环境随会话存一份：后面的探针/取 token 命令是新 shell，得原样回放
+        "pathExtra": _cli_path_extra(cfg), "env": _cli_env(cfg),
+        "domain": str(cfg.get("authUrlDomain") or "").strip(),
+        "statusCommand": str(cfg.get("statusCommand") or "").strip(),
+        "statusMatch": str(cfg.get("statusMatch") or "").strip(),
+        "statusMatchJson": cfg.get("statusMatchJson") or {},
+        "tokenCommand": str(cfg.get("tokenCommand") or "").strip(),
+        "tokenPath": str(cfg.get("tokenPath") or "").strip(),
+        "tokenField": str(cfg.get("tokenField") or "").strip(),
+    }, expire=ttl)
+    log.info("mcp cli auth start: id={} user={} script={}", row.id, user_id, base)
+    return {"stage": "starting", "expiresIn": ttl,
+            "scanHint": str(cfg.get("scanHint") or
+                            "正在沙箱里准备登录程序，稍候会自动给出授权链接")}
+
+
+async def _cli_tokens(run: RunCommand, ctx: dict) -> dict:
+    """把沙箱里的登录态取回来，标准化成 token 响应形状（存进平台凭证库）。
+
+    取不到就报错而不是默默当成成功：这一类认证的意义就在这一步，跳过去会得到一条
+    「弹窗说已认证、真正调用时始终 401」的连接，比直接报错难查得多。
+    """
+    cmd = str(ctx.get("tokenCommand") or "").strip()
+    path = str(ctx.get("tokenPath") or "").strip()
+    head = _cli_ctx_head(ctx)
+    if cmd:
+        out = await _cli_run(run, f"{head}; ( {cmd} ) 2>&1 | tail -c {_CLI_PROBE_TAIL}",
+                             "读取登录凭证")
+    elif path:
+        out = await _cli_run(run, f"{head}; cat {_cli_home_path(path)} 2>&1 | "
+                                  f"tail -c {_CLI_PROBE_TAIL}", "读取登录凭证")
+    else:
+        raise McpAuthError("该连接没有声明取 token 的口（tokenCommand 或 tokenPath），"
+                           "登录回来的凭证平台拿不到", code="MCP_AUTH_BAD_TOKEN")
+    data = _first_json(out)
+    field = str(ctx.get("tokenField") or "").strip()
+    if data and field:
+        # 有的 CLI 把 token 埋在一个私有键里，声明 tokenField 后挑出来拼成标准形状
+        picked = _pick(data, field)
+        if picked:
+            data = {**data, "access_token": picked}
+    if data:
+        return data
+    # 只命令口允许「整行就是个 token」；读文件时拿不到 JSON 基本等于读错了路径
+    # （cat 的报错也在 2>&1 里），不当 token 存，否则会把一串报错存进凭证库
+    line = next((ln.strip() for ln in reversed((out or "").splitlines()) if ln.strip()), "") \
+        if cmd else ""
+    if not line:
+        raise McpAuthError("CLI 已登录，但按声明的口没读到 token：请检查认证配置里的 "
+                           "tokenCommand（要能把 token 打到标准输出）或 tokenPath",
+                           code="MCP_AUTH_BAD_TOKEN")
+    return {"access_token": line}
+
+
+async def poll_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
+    """问一次沙箱：授权链接出来了吗？CLI 说自己登录成了吗？成了就把 token 收回库。
+
+    三份料合成一次命令拿回：每跑一条沙箱命令都要先 attach，拆成三次问会把「探针
+    本身抖动」的概率乘三，而且白等两个来回。
+    """
+    ctx = await redis_client.get(_cli_key(row.id, user_id), to_dict=True)
+    if not isinstance(ctx, dict) or not ctx.get("base"):
+        return {"status": "none", "authorized": False}
+    base = str(ctx["base"])
+    status_cmd = str(ctx.get("statusCommand") or "")
+    # 状态命令「还没登录」时常常退出码非零，那不是执行失败：管道到 tail 把退出码洗成 0，
+    # 否则 _run 会按 ERROR 抛出，把一次正常的「还没扫」报成沙箱故障
+    probe = (f"{_cli_ctx_head(ctx)}; echo {_q(_CLI_SEP_ST)}; "
+             f"( {status_cmd} ) 2>&1 | tail -c {_CLI_PROBE_TAIL}; "
+             f"echo {_q(_CLI_SEP_LOG)}; tail -c {_CLI_PROBE_TAIL} {base}.log 2>/dev/null; "
+             f"echo {_q(_CLI_SEP_EXIT)}; P=$(cat {base}.pid 2>/dev/null); "
+             f'if [ -n "$P" ] && ! kill -0 "$P" 2>/dev/null; then echo EXITED; fi')
+    out = await _cli_run(run, probe, "探测登录状态")
+    status_text, log_text, exited = _cli_split(out)
+    auth_url = _cli_url(log_text or status_text, str(ctx.get("domain") or ""))
+    matched = (_cli_status_matched(status_text, ctx)
+               or _cli_status_matched(log_text, ctx))
+    if matched:
+        tokens = await _cli_tokens(run, ctx)
+        await redis_client.delete(_cli_key(row.id, user_id))
+        cfg = _loads(row.auth_config, "auth_config")
+        cred = await save_credential(row.id, user_id, auth_type=AUTH_CLI, payload=tokens,
+                                     issuer=str(cfg.get("issuer") or ""))
+        log.info("mcp cli auth done: id={} user={} expires_at={}", row.id, user_id,
+                 cred.expires_at)
+        return {"status": "authorized", "authorized": True, "authUrl": auth_url,
+                "expiresAt": _ts(cred.expires_at)}
+    if exited:
+        # 进程跑了又走了、却没检测到登录成功：绝大多数是命令不在 PATH 或装包失败，
+        # 把日志尾部原样带回去比只说「失败了」有用得多
+        await redis_client.delete(_cli_key(row.id, user_id))
+        detail = _cli_tail(log_text or status_text)
+        return {"status": "failed", "authorized": False,
+                "message": ("沙箱里的登录进程已退出但未检测到登录成功：" +
+                            (detail or "命令可能没装好或不在 PATH（认证配置里可调 "
+                                      "installCommand/pathExtra）"))[:400]}
+    return {"status": "pending", "authorized": False, "authUrl": auth_url,
+            "logTail": _cli_tail(log_text), "waitSeconds": 3,
+            "stage": "waiting" if auth_url else "installing"}
+
+
 # ==================== 取有效凭证（过期校验 + 自动续期） ====================
 
 def _is_expired(expires_at: Optional[datetime]) -> bool:
@@ -789,7 +1234,7 @@ async def _refresh(row: McpServer, cred: McpCredential, cfg: dict) -> Optional[d
     }
     try:
         return await _post_token(cfg.get("tokenUrl") or meta.get("tokenEndpoint") or "",
-                                 payload, auth=_basic_auth(cfg, client_id))
+                                 payload, auth=_basic_auth(cfg, client_id), cfg=cfg)
     except McpAuthError as e:
         log.warning("mcp refresh failed id={} user={}: {}", row.id, cred.user_id, e)
         return None
@@ -808,7 +1253,10 @@ def _required_error(row: McpServer, user_id: int) -> McpAuthError:
             "（API Key / 定时触发不带用户），无法完成认证；请把该连接的凭证归属改为共享，"
             "或改由页面发起执行",
             needs_auth=True, code="MCP_AUTH_NO_USER")
-    return McpAuthError(f"MCP 连接「{row.name}」尚未认证，请先完成连接认证",
+    # CLI 托管的登录命令只能跑在沙箱里，不说在哪一页发起，用户会在管理页找半天入口
+    where = "（该类认证只能在深度探索页现场发起，登录命令要跑在沙箱里）" \
+        if _norm_auth(row.auth_type) == AUTH_CLI else ""
+    return McpAuthError(f"MCP 连接「{row.name}」尚未认证，请先完成连接认证{where}",
                         needs_auth=True, code="MCP_AUTH_REQUIRED")
 
 
@@ -822,10 +1270,15 @@ async def get_access_token(row: McpServer, user_id: int) -> dict:
     if cred is None or not cred.access_token or cred.status == CRED_REVOKED:
         raise _required_error(row, user_id)
     if cred.status == CRED_EXPIRED or _is_expired(cred.expires_at):
-        tokens = await _refresh(row, cred, cfg)
+        # CLI 托管没有服务端可续这条路：refresh 要重跑登录命令，那是沙箱里的事，
+        # 去 discover 一个不存在的 token_endpoint 只会白绕一圈，直接把状态如实报出去
+        cli_hosted = _norm_auth(row.auth_type) == AUTH_CLI
+        tokens = None if cli_hosted else await _refresh(row, cred, cfg)
         if not tokens:
             await mark_expired(row.id, user_id)
-            raise McpAuthError(f"MCP 连接「{row.name}」的登录态已过期，请重新认证",
+            raise McpAuthError(f"MCP 连接「{row.name}」的登录态已过期，请重新认证"
+                               + ("（到深度探索页重新发起，登录命令要跑在沙箱里）"
+                                  if cli_hosted else ""),
                                needs_auth=True, code="MCP_AUTH_EXPIRED")
         cred = await save_credential(row.id, user_id, auth_type=cred.auth_type or AUTH_OAUTH,
                                      payload=tokens, client_id=cred.client_id or "",
@@ -864,6 +1317,12 @@ def public_config(cfg: Optional[dict]) -> dict:
     out = dict(cfg or {})
     out["hasClientSecret"] = bool(str(out.get("clientSecret") or "").strip())
     out.pop("clientSecret", None)
+    # CLI 的 env 里同样可能塞机密（DWS_CLIENT_SECRET 一类）：按键名判，命中的值脱敏，
+    # 回写时由 mcp_service 按库里旧值补回（见 ENV_MASK）
+    env = out.get("env")
+    if isinstance(env, dict):
+        out["env"] = {k: (ENV_MASK if _ENV_SECRET_RE.search(str(k)) and str(v).strip() else v)
+                      for k, v in env.items()}
     return out
 
 

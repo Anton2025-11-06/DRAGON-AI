@@ -29,10 +29,11 @@ class McpServer(Base):
     args: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True, comment="STDIO 启动参数 JSON 数组")
     env: Mapped[Optional[str]] = mapped_column(String(1000), nullable=True, comment="环境变量 JSON 对象")
     description: Mapped[Optional[str]] = mapped_column(String(500), nullable=True, comment="MCP 描述")
-    # 认证方式 NONE/STATIC/OAUTH/DEVICE（取值语义见 services/mcp_auth.py 文件头）：
+    # 认证方式 NONE/STATIC/OAUTH/DEVICE/CLI（取值语义见 services/mcp_auth.py 文件头）：
     # 旧库里这批列靠 sql/mcp_auth_upgrade.sql 补，默认 NONE = 与改造前完全一致
+    # 新增 CLI 只多一个字符串取值，列本身是 VARCHAR(16) 自由串，不需要 DDL
     auth_type: Mapped[str] = mapped_column(String(16), nullable=False, default="NONE",
-                                           comment="认证方式 NONE/STATIC/OAUTH/DEVICE")
+                                           comment="认证方式 NONE/STATIC/OAUTH/DEVICE/CLI")
     # auth_config 是「声明」（表单字段 / header·query 映射 / OAuth 端点覆盖），可下发前端；
     # auth_secret 是「值」（连接级共享凭证），只在服务端注入请求，绝不进任何响应体
     auth_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="认证声明 JSON")
@@ -47,12 +48,15 @@ class McpServer(Base):
 
 
 class McpCredential(Base):
-    """MCP 认证凭证表（OAuth / 设备码拿到的 token 缓存与过期校验落点）。
+    """MCP 认证凭证表（OAuth / 设备码 / CLI 托管拿到的 token 缓存与过期校验落点）。
 
     一行 = 一个用户在一台连接上的当前凭证（(mcp_id, user_id) 唯一）。不复用
     tb_mcp_server.auth_secret：那份是连接自带的静态密钥，这份是带 TTL、要续期的
     会话令牌，生命周期与归属都不同，混在一列里会让「改了连接配置」顺手把所有人的
     token 清掉。
+
+    CLI 托管这一类没有 refresh_token：登录态在沙箱里的 CLI 手上，要续就得重跑一次
+    登录命令（那是深度探索页现场的事），所以到期直接标 EXPIRED 让人重连。
     """
     __tablename__ = "tb_mcp_credential"
 
@@ -61,7 +65,7 @@ class McpCredential(Base):
     # 0 = 连接级（保留给未来跨用户共享的机器凭证）；正常授权永远是登录用户本人
     user_id: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="凭证归属用户 0-连接级")
     auth_type: Mapped[str] = mapped_column(String(16), nullable=False, default="OAUTH",
-                                           comment="来源认证方式 OAUTH/DEVICE/STATIC")
+                                           comment="来源认证方式 OAUTH/DEVICE/STATIC/CLI")
     access_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="访问令牌")
     refresh_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="刷新令牌")
     token_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, default="Bearer",

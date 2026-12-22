@@ -33,8 +33,11 @@ export interface McpServerConfig {
   authConfigured?: boolean;
 }
 
-/** 认证方式：无 / 静态凭证 / 授权码跳转 / 设备码扫码 */
-export type McpAuthType = 'DEVICE' | 'NONE' | 'OAUTH' | 'STATIC';
+/**
+ * 认证方式：无 / 静态凭证 / 授权码跳转 / 设备码扫码 / CLI 托管
+ * （CLI 托管的登录命令要跑在沙箱里，只能在深度探索页现场发起）
+ */
+export type McpAuthType = 'CLI' | 'DEVICE' | 'NONE' | 'OAUTH' | 'STATIC';
 /** 凭证归属 */
 export type McpAuthScope = 'SHARED' | 'USER';
 
@@ -59,25 +62,64 @@ export interface McpAuthInjectRule {
 
 /**
  * 认证声明（auth_config）：STATIC 用 fields/headers/query，
- * OAUTH/DEVICE 用端点覆盖（留空即按 .well-known 自动发现）。
+ * OAUTH/DEVICE 用端点覆盖（留空即按 .well-known 自动发现），
+ * CLI 用一组沙箱内命令（loginCommand/statusCommand/…）。
+ * 非标 IdP（钉钉一类）另有四个口子：pkce/tokenBody/paramAliases/authorizeParams。
  */
 export interface McpAuthConfig {
+  /** 往授权跳转追加厂商私有参数，如 {prompt:'consent'} */
+  authorizeParams?: Record<string, string>;
   authorizeUrl?: string;
+  /** CLI：授权链接优先匹配这个域名（CLI 输出里往往有好几条 url） */
+  authUrlDomain?: string;
+  /** CLI：判断「包是不是已经装过」的探针，写了才不会每次认证都重装一遍 */
+  checkCommand?: string;
   clientId?: string;
   /** 只写不读：下发时被剔掉，换成 hasClientSecret */
   clientSecret?: string;
   deviceAuthorizationUrl?: string;
+  /**
+   * CLI：跑命令前导出到沙箱 shell 的变量，如 {DWS_CONFIG_DIR:'~/.dws'}。
+   * 键名含 SECRET/TOKEN/KEY 一类字的值下发时被脱敏成 ***，不改它就别重填。
+   */
+  env?: Record<string, string>;
   fields?: McpAuthFieldDecl[];
   hasClientSecret?: boolean;
   headers?: Record<string, McpAuthInjectRule>;
+  /** CLI：装 CLI 本身（沙箱里已装 node/npm，npm i -g xxx 即可） */
+  installCommand?: string;
   issuer?: string;
+  /** CLI：登录命令，阻塞到用户扫完码，故在沙箱里后台跑 */
+  loginCommand?: string;
+  /** CLI：本次登录等待上限（秒），封顶 900 */
+  loginTimeout?: number;
+  /** CLI：npm -g 的 bin 目录不在沙箱默认 PATH 里时补一段 */
+  pathExtra?: string;
+  /** 非标 IdP 不接受 PKCE 时显式关掉（缺省即按发现结果自动带） */
+  pkce?: boolean;
+  /** 出站参数改名，如 {grant_type:'grantType',client_id:'clientId'} */
+  paramAliases?: Record<string, string>;
   query?: Record<string, McpAuthInjectRule>;
   registrationUrl?: string;
-  /** RFC8707 resource indicator，缺省用连接 url */
-  resource?: string;
-  /** 扫码提示文案（OAUTH/DEVICE 弹窗里显示） */
+  /** RFC8707 resource indicator，缺省用连接 url；厂商不认时给 false 关掉 */
+  resource?: false | string;
+  /** 扫码提示文案（OAUTH/DEVICE/CLI 弹窗里显示） */
   scanHint?: string;
   scopes?: string;
+  /** CLI：查「现在登录了吗」 */
+  statusCommand?: string;
+  /** CLI：正则，命中即算已登录 */
+  statusMatch?: string;
+  /** CLI：键值判据，状态输出的 JSON 里每个键都对上才算已登录 */
+  statusMatchJson?: Record<string, any>;
+  /** 非标 IdP 要 JSON 请求体时给 "json"（缺省是 OAuth 的表单编码） */
+  tokenBody?: string;
+  /** CLI：把 token 打到标准输出的命令 */
+  tokenCommand?: string;
+  /** CLI：token 埋在该 JSON 的哪个私有键里 */
+  tokenField?: string;
+  /** CLI：或者直接从沙箱里这个文件读 token（支持 ~ 前缀） */
+  tokenPath?: string;
   tokenUrl?: string;
 }
 
@@ -107,7 +149,7 @@ export interface McpAuthConnectResult extends Partial<McpAuthStatus> {
   /** 本次授权会话还能活多久（秒）：设备码 TTL、OAuth 扫码超时都靠它画倒计时 */
   expiresIn?: number;
   interval?: number;
-  mode: 'DEVICE' | 'NONE' | 'OAUTH' | 'STATIC';
+  mode: 'CLI' | 'DEVICE' | 'NONE' | 'OAUTH' | 'STATIC';
   scanHint?: string;
   state?: string;
   userCode?: string;
@@ -123,6 +165,25 @@ export interface McpAuthPollResult {
   message?: string;
   status:
     'authorized' | 'denied' | 'expired' | 'none' | 'pending' | 'slow_down';
+  waitSeconds?: number;
+}
+
+/**
+ * CLI 托管认证的轮询回执（POST /api/harness/mcp-auth/{id}/poll）。
+ * 比设备码那份额外带回授权链接与日志尾部：链接是从沙箱里的登录输出上扫的，
+ * 发起那一刻还没打印，只能等轮询逐步推进。
+ */
+export interface McpCliAuthPollResult {
+  authorized: boolean;
+  /** 从 CLI 输出里抓到的授权链接，未打印时为空 */
+  authUrl?: string;
+  expiresAt?: null | number;
+  /** 登录日志尾部（只给人看进度，不当判据） */
+  logTail?: string;
+  message?: string;
+  /** installing-还在装包 / waiting-已给出链接在等扫码 */
+  stage?: string;
+  status: 'authorized' | 'failed' | 'none' | 'pending';
   waitSeconds?: number;
 }
 
@@ -342,4 +403,27 @@ export const AuthDiscover = (data: {
     url: data.url,
     auth_type: data.authType || 'OAUTH',
     auth_config: data.authConfig || {},
+  });
+
+// ==================== CLI 托管认证（第 5 类，只走 harness 的沙箱口） ====================
+// 为什么不挂在 /api/workflow/mcp-auth：登录命令必须在沙箱里跑，而沙箱只有 service_harness
+// 那个进程管得到（workflow 侧的 MCP 列表页根本没有执行通道），所以它在管理页连不上。
+
+/**
+ * 发起 CLI 托管登录（写登录脚本 + nohup 后台拉起）。
+ * session_id 可选：传了就在该会话的沙箱里跑，不传则用本用户默认工作区。
+ * 冷启动可能触发分钟级沙箱 bootstrap，这里给 120s；弹窗里靠 stage 文案说明在等什么。
+ */
+export const CliAuthConnect = (id: number, sessionId = '') =>
+  defHttp.post<McpAuthConnectResult>(
+    `/api/harness/mcp-auth/${id}/connect`,
+    null,
+    { params: { session_id: sessionId }, timeout: 120_000 },
+  );
+
+/** 轮询一次：探成则平台顺手把 token 收回凭证库（worker 建连只能用库里那份） */
+export const CliAuthPoll = (id: number, sessionId = '') =>
+  defHttp.post<McpCliAuthPollResult>(`/api/harness/mcp-auth/${id}/poll`, null, {
+    params: { session_id: sessionId },
+    timeout: 45_000,
   });
