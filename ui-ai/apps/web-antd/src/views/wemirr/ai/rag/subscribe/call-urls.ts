@@ -455,21 +455,64 @@ function drainFrames(buffer: string): { frames: string[]; rest: string } {
   return { frames: parts.filter(Boolean), rest };
 }
 
+/** 报错时只给路径，不把 token 明文重复粘进错误文案 */
+function urlPathName(url: string): string {
+  try {
+    return new URL(url, pageOrigin() || undefined).pathname;
+  } catch {
+    return url;
+  }
+}
+
+/** 被 nginx / 前端路由接管的特征：回了 HTML 而不是 JSON / event-stream */
+function isHtmlReply(headers: Headers): boolean {
+  return (headers.get('content-type') || '').includes('text/html');
+}
+
 /**
- * 服务端回的 message 地址是相对它自己挂载点的（/messages/?session_id=xxx），
- * 浏览器看到的却是 /api/rag/mcp-sse/sse——按 origin 直接解析会把 /api/rag/mcp-sse
- * 前缀弄丢（网关靠这段路径路由），所以拿 SSE 地址的目录补成绝对地址。
+ * endpoint 事件里的 message 地址有几种写法（取决于 SDK 版本与它是否尊重 root_path）：
+ * 绝对地址、带子应用挂载点（/mcp-sse/messages/）、只给 /messages/。而浏览器真能访问的
+ * 路径是 /api/rag/mcp-sse/messages/——前缀由 nginx + 网关的路由决定，丢了就 404。
+ * 与其猜哪一种，不如把候选地址按可能性列出，POST 吃 404 时自动换下一个。
  */
-function resolveMessageUrl(endpoint: string, sseUrl: string): string {
-  if (/^https?:\/\//i.test(endpoint)) return endpoint;
+function messageUrlCandidates(endpoint: string, sseUrl: string): string[] {
   let sse: URL;
   try {
     sse = new URL(sseUrl, pageOrigin() || undefined);
   } catch {
-    return '';
+    return [];
   }
-  if (!endpoint.startsWith('/')) return new URL(endpoint, sse).toString();
-  return `${sse.origin}${sse.pathname.replace(/\/[^/]*$/, '')}${endpoint}`;
+  const out: string[] = [];
+  const push = (full: string) => {
+    if (full && !out.includes(full)) out.push(full);
+  };
+  let path = endpoint;
+  // 绝对地址：origin 是浏览器真能访问的才直接照用（容器内地址根本发不出去），
+  // 但无论如何都把它的 path 按对外前缀重拼一份当后备
+  if (/^https?:\/\//i.test(endpoint)) {
+    let abs: URL;
+    try {
+      abs = new URL(endpoint);
+    } catch {
+      return [];
+    }
+    if (!isInternalOrigin(abs.origin)) push(abs.toString());
+    path = `${abs.pathname}${abs.search}`;
+  }
+  if (!path.startsWith('/')) {
+    push(new URL(path, sse).toString());
+    return out;
+  }
+  const prefix = sse.pathname.replace(/\/[^/]*$/, '');
+  // 地址里已经带了对外前缀（/api/rag/mcp-sse/...）就别再拼一遍
+  if (prefix && path.startsWith(prefix)) push(`${sse.origin}${path}`);
+  // 只带了子应用挂载点（/mcp-sse/...）：把这一段换成对外前缀
+  const last = prefix.split('/').findLast(Boolean) || '';
+  if (last && path.startsWith(`/${last}`))
+    push(`${sse.origin}${prefix}${path.slice(last.length + 1)}`);
+  push(`${sse.origin}${prefix}${path}`);
+  push(`${sse.origin}${path}`);
+  return out;
 }
 
 function withTimeout<T>(label: string, ms: number, op: Promise<T>): Promise<T> {
@@ -510,8 +553,14 @@ async function openSseChannel(
   if (!resp.ok) {
     const text = await resp.text().catch(() => '');
     ctrl.abort();
+    const tail =
+      resp.status === 404
+        ? '（service_rag 没挂上 /mcp-sse：看启动日志有没有「知识库订阅 MCP 已挂载」）'
+        : '';
     throw new Error(
-      `SSE 握手被拒：HTTP ${resp.status}${text ? ` — ${text.slice(0, 200)}` : ''}`,
+      `SSE 入口不通：${urlPathName(url)} 回 HTTP ${resp.status}${
+        text ? ` — ${text.slice(0, 200)}` : ''
+      }${tail}`,
     );
   }
   const stream = resp.body;
@@ -525,7 +574,9 @@ async function openSseChannel(
     number,
     { reject: (error: any) => void; resolve: (value: any) => void }
   >();
-  let endpoint = '';
+  let candidates: string[] = [];
+  let endpointAt = 0;
+  let endpointUsed = '';
   let sessionId = '';
   let settled = false;
   let abortEndpoint: (error: any) => void = () => {};
@@ -543,10 +594,12 @@ async function openSseChannel(
 
   const onFrame = (frame: SseFrame) => {
     if (frame.event === 'endpoint') {
-      endpoint = resolveMessageUrl(frame.data, url);
+      candidates = messageUrlCandidates(frame.data, url);
+      endpointAt = 0;
       const hit = /[?&]session_id=([^&]+)/.exec(frame.data);
       sessionId = hit?.[1] ? decodeURIComponent(hit[1]) : '';
-      if (!endpoint) abortEndpoint(new Error('endpoint 事件里的地址无法解析'));
+      if (candidates.length === 0)
+        abortEndpoint(new Error('endpoint 事件里的地址无法解析'));
       else if (!settled) {
         settled = true;
         readyEndpoint();
@@ -600,20 +653,43 @@ async function openSseChannel(
   }
 
   const post = async (body: Record<string, any>): Promise<Response> => {
-    try {
-      return await fetch(endpoint, {
-        body: JSON.stringify(body),
-        headers: {
-          Accept: 'application/json, text/event-stream',
-          'Content-Type': 'application/json',
-          'MCP-Protocol-Version': PROTOCOL_VERSION,
-          'X-Sub-Token': token,
-        },
-        method: 'POST',
-        signal: ctrl.signal,
-      });
-    } catch (error: any) {
-      throw new Error(`发不出 ${body.method}：${error?.message || error}`);
+    // 第一个候选地址打空就换下一个（见 messageUrlCandidates）
+    for (;;) {
+      const target = candidates[endpointAt] || '';
+      if (!target) throw new Error('endpoint 事件没给出可用的 message 地址');
+      endpointUsed = target;
+      let res: Response;
+      try {
+        res = await fetch(target, {
+          body: JSON.stringify(body),
+          headers: {
+            Accept: 'application/json, text/event-stream',
+            'Content-Type': 'application/json',
+            'MCP-Protocol-Version': PROTOCOL_VERSION,
+            'X-Sub-Token': token,
+          },
+          method: 'POST',
+          signal: ctrl.signal,
+        });
+      } catch (error: any) {
+        throw new Error(`发不出 ${body.method}：${error?.message || error}`);
+      }
+      // 前缀不对时不一定回 404，也常被 nginx / 前端路由兜底成一个 HTML 页面
+      const miss = res.status === 404 || (res.ok && isHtmlReply(res.headers));
+      if (miss && endpointAt < candidates.length - 1) {
+        await res.text().catch(() => '');
+        endpointAt += 1;
+        continue;
+      }
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(
+          `${body.method} 被拒：${urlPathName(target)} 回 HTTP ${res.status}${
+            text ? ` — ${text.slice(0, 200)}` : ''
+          }`,
+        );
+      }
+      return res;
     }
   };
 
@@ -628,14 +704,19 @@ async function openSseChannel(
     );
     try {
       const resp2 = await post(body);
+      const html = isHtmlReply(resp2.headers);
       const text = await resp2.text().catch(() => '');
       const inline = parseRpcPayload(text);
-      if (!resp2.ok) throw new Error(describeError(inline, resp2.status, text));
       if (inline?.result !== undefined || inline?.error !== undefined) {
         pending.delete(id);
         if (inline.error) throw new Error(JSON.stringify(inline.error));
         return inline;
       }
+      // 候选地址全跑完还是不像 MCP 的回执：直接报错，别让人干等一轮超时
+      if (html)
+        throw new Error(
+          `${method} 打到 ${urlPathName(endpointUsed)} 回的是 HTML，不是 JSON-RPC（message 路径没落到 MCP 子应用）`,
+        );
       return await withTimeout(`${method} 等不到响应`, timeoutMs, waiter);
     } catch (error) {
       pending.delete(id);

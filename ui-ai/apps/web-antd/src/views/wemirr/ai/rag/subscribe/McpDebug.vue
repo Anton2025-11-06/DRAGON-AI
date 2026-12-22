@@ -55,7 +55,10 @@ const transportOptions = computed(() => {
   return list;
 });
 
-const transport = ref<McpTransport>(hasStreamable.value ? 'streamable' : 'sse');
+// 传输选择交给父页（v-model:transport）：上半屏的 mcpServers 客户端配置要跟着它变
+const transport = defineModel<McpTransport>('transport', {
+  default: 'streamable',
+});
 // 会话对象里全是闭包方法，别让它被 reactive 包一层
 const client = shallowRef<McpClient | null>(null);
 const rows = ref<ToolRow[]>([]);
@@ -88,6 +91,16 @@ function endpointUrl(): string {
       : props.detail.mcpUrls?.streamable;
   return withBase(raw, props.baseUrl);
 }
+
+/** 订阅没开放选中的那条传输时，自动切到有的一条（客户端配置也跟着变） */
+function normalizeTransport() {
+  const wanted = transport.value === 'sse' ? hasSse.value : hasStreamable.value;
+  if (wanted) return;
+  if (hasStreamable.value || hasSse.value)
+    transport.value = hasStreamable.value ? 'streamable' : 'sse';
+}
+
+normalizeTransport();
 
 /** SSE 是一条常驻长连接，重连/换传输/切订阅都得先关掉旧的 */
 function disconnect() {
@@ -247,7 +260,7 @@ watch(
   () => {
     disconnect();
     errorText.value = '';
-    transport.value = hasStreamable.value ? 'streamable' : 'sse';
+    normalizeTransport();
   },
 );
 onBeforeUnmount(() => client.value?.close());

@@ -19,6 +19,8 @@ import {
 } from '@ant-design/icons-vue';
 import { Alert, Button, Input, message, Space, Tag } from 'ant-design-vue';
 
+import { copyToClipboard } from '#/utils/clipboard';
+
 import { callRest, withBase } from './call-urls';
 
 const props = defineProps<{
@@ -176,10 +178,10 @@ async function run(kind: 'list' | 'retrieve') {
 
 async function copyText(text?: null | string) {
   if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
+  // http 部署下 navigator.clipboard 不存在，只能走 execCommand 兜底
+  if (await copyToClipboard(text)) {
     message.success('已复制');
-  } catch {
+  } else {
     message.warning('复制失败，请手动选择文本');
   }
 }

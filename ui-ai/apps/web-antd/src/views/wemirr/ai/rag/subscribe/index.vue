@@ -18,12 +18,14 @@
  */
 import type { KbOption } from '../doc/api';
 import type { KbSubResp, KbSubSaveReq, KbSubStrategy } from './api';
+import type { McpTransport } from './call-urls';
 
 import { computed, onMounted, reactive, ref } from 'vue';
 
 import { useAccess } from '@vben/access';
 
 import {
+  CopyOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -52,6 +54,8 @@ import {
   Textarea,
   Tooltip,
 } from 'ant-design-vue';
+
+import { copyToClipboard } from '#/utils/clipboard';
 
 import {
   CreateKbSub,
@@ -359,6 +363,8 @@ const detailTab = ref('basic');
 // curl 与客户端配置默认收起：先让人看到地址与调试入口，示例是要时才展开的次要信息
 const curlOpen = ref(false);
 const mcpConfigOpen = ref(false);
+// MCP 传输选择放在本页而不是调试组件里：上半屏那份 mcpServers 客户端配置要跟着它变
+const mcpTransport = ref<McpTransport>('streamable');
 const exposesRest = computed(() =>
   Boolean(detail.value?.exposeTypes?.includes(EXPOSE_REST)),
 );
@@ -373,6 +379,7 @@ async function openDetailById(id: number) {
   detailTab.value = 'basic';
   curlOpen.value = false;
   mcpConfigOpen.value = false;
+  mcpTransport.value = 'streamable';
   try {
     detail.value = await KbSubDetail(id);
   } catch (error: any) {
@@ -388,10 +395,11 @@ function openDetail(row: KbSubResp) {
 
 async function copyText(text?: null | string) {
   if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
+  // 必须走 #/utils/clipboard：http 部署下 navigator.clipboard 直接是 undefined，
+  // 裸用它点了按钮只会永远弹「复制失败」。
+  if (await copyToClipboard(text)) {
     message.success('已复制到剪贴板');
-  } catch {
+  } else {
     message.warning('复制失败，请手动选择文本复制');
   }
 }
@@ -481,19 +489,35 @@ const restListExample = computed(() => {
   );
 });
 
-const mcpConfig = computed(() => {
+/**
+ * 客户端配置跟随选中的传输：第三方粘进 mcp.json 的那一份必须和下面调试用的通道一致。
+ * 写死 streamable 会让「只开放 SSE」的订阅拿到一份连不上的配置；选中的那条没开放时
+ * 退回另一条（与 McpDebug.normalizeTransport 同一口径，两边显示不会打架）。
+ */
+const mcpConfigSse = computed(() => {
   const streamable = displayMcpStreamUrl.value;
   const sse = displayMcpSseUrl.value;
-  const items: Record<string, any> = {};
-  if (streamable) {
-    items['kb-subscription'] = { url: streamable };
-  } else if (sse) {
-    items['kb-subscription'] = { url: sse, transport: 'sse' };
-  }
-  return Object.keys(items).length > 0
-    ? JSON.stringify({ mcpServers: items }, null, 2)
-    : '';
+  return mcpTransport.value === 'sse'
+    ? Boolean(sse)
+    : !streamable && Boolean(sse);
 });
+
+const mcpConfig = computed(() => {
+  const url = mcpConfigSse.value
+    ? displayMcpSseUrl.value
+    : displayMcpStreamUrl.value;
+  if (!url) return '';
+  const server: Record<string, any> = { url };
+  // transport 只给认这个字段的客户端（Cursor / Claude Desktop 一类）用，SSE 才需要标
+  if (mcpConfigSse.value) server.transport = 'sse';
+  return JSON.stringify({ mcpServers: { 'kb-subscription': server } }, null, 2);
+});
+
+const mcpConfigLabel = computed(() =>
+  mcpConfigSse.value
+    ? '查看 mcpServers 配置（SSE）'
+    : '查看 mcpServers 配置（Streamable HTTP）',
+);
 
 onMounted(() => {
   loadOptions();
@@ -605,14 +629,18 @@ onMounted(() => {
           </template>
           <template v-else-if="column.key === 'action'">
             <Space :size="4">
-              <Button size="small" type="link" @click="openDetail(record)">
+              <Button
+                size="small"
+                type="link"
+                @click="openDetail(record as KbSubResp)"
+              >
                 详情
               </Button>
               <Button
                 v-if="canEdit"
                 size="small"
                 type="link"
-                @click="openEdit(record)"
+                @click="openEdit(record as KbSubResp)"
               >
                 编辑
               </Button>
@@ -621,7 +649,7 @@ onMounted(() => {
                 title="删除订阅？token 将立即失效且不可恢复"
                 ok-text="删除"
                 cancel-text="取消"
-                @confirm="onDelete(record)"
+                @confirm="onDelete(record as KbSubResp)"
               >
                 <Button size="small" type="link" danger>删除</Button>
               </Popconfirm>
@@ -1029,12 +1057,20 @@ onMounted(() => {
         </TabPane>
 
         <TabPane key="mcp" tab="MCP 服务" :disabled="!exposesMcp">
-          <div v-if="displayMcpStreamUrl" class="copy-row">
+          <div
+            v-if="displayMcpStreamUrl"
+            class="copy-row"
+            :class="{ 'url-on': !mcpConfigSse }"
+          >
             <span class="url-tag">Streamable</span>
             <Input :value="displayMcpStreamUrl" readonly />
             <Button @click="copyText(displayMcpStreamUrl)">复制</Button>
           </div>
-          <div v-if="displayMcpSseUrl" class="copy-row">
+          <div
+            v-if="displayMcpSseUrl"
+            class="copy-row"
+            :class="{ 'url-on': mcpConfigSse }"
+          >
             <span class="url-tag">SSE</span>
             <Input :value="displayMcpSseUrl" readonly />
             <Button @click="copyText(displayMcpSseUrl)">复制</Button>
@@ -1045,19 +1081,23 @@ onMounted(() => {
               type="link"
               @click="mcpConfigOpen = !mcpConfigOpen"
             >
-              {{
-                mcpConfigOpen
-                  ? '收起客户端配置'
-                  : '查看 mcpServers 配置（直接粘贴）'
-              }}
+              {{ mcpConfigOpen ? '收起客户端配置' : mcpConfigLabel }}
             </Button>
-            <span class="hint">暴露 list_knowledge_bases 与 kb_search</span>
+            <span class="hint">配置按下方所选传输生成</span>
           </div>
-          <pre v-if="mcpConfigOpen && mcpConfig" class="code-block">{{
-            mcpConfig
-          }}</pre>
+          <template v-if="mcpConfigOpen && mcpConfig">
+            <pre class="code-block">{{ mcpConfig }}</pre>
+            <Button size="small" type="link" @click="copyText(mcpConfig)">
+              <template #icon><CopyOutlined /></template>
+              复制配置
+            </Button>
+          </template>
 
-          <McpDebug :detail="detail" :base-url="effectiveBase.base" />
+          <McpDebug
+            v-model:transport="mcpTransport"
+            :detail="detail"
+            :base-url="effectiveBase.base"
+          />
         </TabPane>
       </Tabs>
       <Empty v-else description="没有详情数据" />
@@ -1323,6 +1363,12 @@ onMounted(() => {
   min-width: 62px;
   font-size: 12px;
   color: #555;
+}
+
+/* 与上方 mcpServers 配置同步高亮，免得对着两条地址猜哪条是正在用的 */
+.url-on .url-tag {
+  color: #1677ff;
+  font-weight: 600;
 }
 
 .code-block {
