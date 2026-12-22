@@ -406,7 +406,7 @@ export default function createCrudOptions(
                 '非标 IdP: {"pkce":false,"tokenBody":"json","paramAliases":{"grant_type":"grantType"},"authorizeParams":{"prompt":"consent"}}\n' +
                 'CLI 托管: {"installCommand":"npm i -g xxx-cli","checkCommand":"command -v xxx",' +
                 '"loginCommand":"xxx auth login --device -y","statusCommand":"xxx auth status --format json",' +
-                '"statusMatchJson":{"authenticated":true},"env":{"XXX_CONFIG_DIR":"/root/.xxx"},' +
+                '"statusMatchJson":{"authenticated":true},"loginEnv":{"DWS_CHANNEL":"xxx"},' +
                 '"tokenPath":"~/.xxx/token.json","tokenField":"accessToken","authUrlDomain":"login.xxx.com"}',
               rows: 5,
             },
@@ -414,7 +414,7 @@ export default function createCrudOptions(
               '静态凭证必填 fields 与 headers/query；CLI 托管必填 loginCommand/statusCommand/' +
               '登录判据/token 取回口（tokenCommand 或 tokenPath）。CLI 的登录命令得选不依赖本机' +
               '回调的形态（沙箱里的 127.0.0.1 不是用户浏览器那台，拿 loopback 接 code 天生跑不通，' +
-              'dws 用 --device）。clientSecret 与 env 里的机密值属于机密，下发时脱敏，' +
+              'dws 用 --device）。clientSecret 与 loginEnv 里的机密值属于机密，下发时脱敏，' +
               '没改动就别重填',
             rules: [jsonRule('认证配置')],
             show: authDeclared,

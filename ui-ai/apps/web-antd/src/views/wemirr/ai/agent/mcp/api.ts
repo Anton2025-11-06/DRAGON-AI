@@ -78,11 +78,6 @@ export interface McpAuthConfig {
   /** 只写不读：下发时被剔掉，换成 hasClientSecret */
   clientSecret?: string;
   deviceAuthorizationUrl?: string;
-  /**
-   * CLI：跑命令前导出到沙箱 shell 的变量，如 {DWS_CONFIG_DIR:'~/.dws'}。
-   * 键名含 SECRET/TOKEN/KEY 一类字的值下发时被脱敏成 ***，不改它就别重填。
-   */
-  env?: Record<string, string>;
   fields?: McpAuthFieldDecl[];
   hasClientSecret?: boolean;
   headers?: Record<string, McpAuthInjectRule>;
@@ -91,6 +86,12 @@ export interface McpAuthConfig {
   issuer?: string;
   /** CLI：登录命令，阻塞到用户扫完码，故在沙箱里后台跑 */
   loginCommand?: string;
+  /**
+   * CLI：跑登录/状态命令前导出到沙箱 shell 的变量，如 {DWS_CONFIG_DIR:'~/.dws'}。
+   * 与 auth_config 里的 env 无关：那个是注入给 MCP 子进程的环境变量（自动加 MCP_ 前缀）。
+   * 键名含 SECRET/TOKEN/KEY 一类字的值下发时被脱敏成 ***，没改动就别重填。
+   */
+  loginEnv?: Record<string, string>;
   /** CLI：本次登录等待上限（秒），封顶 900 */
   loginTimeout?: number;
   /** CLI：npm -g 的 bin 目录不在沙箱默认 PATH 里时补一段 */

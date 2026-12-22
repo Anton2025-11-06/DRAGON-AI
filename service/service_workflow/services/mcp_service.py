@@ -501,8 +501,8 @@ class McpServerService:
         回跳地址，配了也永远认证不完（不如在保存时就拒掉）。CLI 托管反而就是 STDIO
         那一档的常见形态——厂商给一条登录命令 + 一个 stdio server，token 走环境变量注入。
 
-        old_cfg 是库里那份：auth_config 整份覆盖写，而 public_config 下发时会把 env 里的
-        机密值脱敏成 ***，不拿旧值补回，用户改个连接名就会把 DWS_CLIENT_SECRET 洗掉。
+        old_cfg 是库里那份：auth_config 整份覆盖写，而 public_config 下发时会把 loginEnv
+        里的机密值脱敏成 ***，不拿旧值补回，用户改个连接名就会把 DWS_CLIENT_SECRET 洗掉。
         """
         if auth_type is None:
             return {}
@@ -513,8 +513,8 @@ class McpServerService:
                                                                       mcp_auth.AUTH_DEVICE):
             raise ValueError("STDIO 连接不支持 OAuth/设备码认证（无浏览器回跳地址），"
                              "请改用静态凭证")
-        checked_env = checked["authConfig"].get("env")
-        old_env = (old_cfg or {}).get("env")
+        checked_env = checked["authConfig"].get("loginEnv")
+        old_env = (old_cfg or {}).get("loginEnv")
         if isinstance(checked_env, dict) and isinstance(old_env, dict):
             for k, v in checked_env.items():
                 if v == mcp_auth.ENV_MASK and old_env.get(k):

@@ -103,7 +103,7 @@ _CLI_TTL = 900
 _CLI_PATH_EXTRA = "/usr/local/bin:/usr/bin:/usr/local/npm/bin:/root/.npm-global/bin"
 # 一次探针最多读回多少字节（日志可能刷得很长，读多了白占沙箱往返的带宽）
 _CLI_PROBE_TAIL = 4000
-# CLI 的 env 声明里撞上这些词的键名，下发前端时脱敏成 ENV_MASK（回写按库里旧值补回）：
+# CLI 的 loginEnv 声明里撞上这些词的键名，下发前端时脱敏成 ENV_MASK（回写按库里旧值补回）：
 # DWS_CLIENT_SECRET 这类要能配，但 auth_config 是所有能看到这条连接的人都读得到的
 ENV_MASK = "***"
 _ENV_SECRET_RE = re.compile(r"SECRET|TOKEN|PASSWORD|CREDENTIAL|KEY", re.I)
@@ -220,12 +220,13 @@ def validate_auth_config(auth_type: str, auth_config: Optional[dict],
                     "tokenField", "tokenPath"):
             if cfg.get(key) is not None and not isinstance(cfg.get(key), str):
                 raise McpAuthError(f"CLI 认证声明的 {key} 必须是字符串命令或文案")
-        # env 是要 export 进 shell 的，键名必须像个变量名（值只收标量，dict/list 一落
-        # 脚本就是坏 shell）；名字宽进严出，靠正则挡掉「键名里藏分号」这种拼接口子
-        env = cfg.get("env")
+        # loginEnv 是要 export 进沙箱 shell 的，键名必须像个变量名（值只收标量，dict/list
+        # 一落脚本就是坏 shell）；靠正则挡掉「键名里藏分号」这种拼接口子。不叫 env 是因为
+        # env 这个键已被「STDIO 子进程环境变量注入」占用（见 build_stdio_env）
+        env = cfg.get("loginEnv")
         if env is not None:
             if not isinstance(env, dict) or len(env) > 20:
-                raise McpAuthError("CLI 认证声明的 env 必须是不超过 20 项的 JSON 对象")
+                raise McpAuthError("CLI 认证声明的 loginEnv 必须是不超过 20 项的 JSON 对象")
             for name, value in env.items():
                 if not _ENV_NAME_RE.fullmatch(str(name)):
                     raise McpAuthError(f"CLI 认证声明的环境变量名不合法: {name}")
@@ -233,7 +234,7 @@ def validate_auth_config(auth_type: str, auth_config: Optional[dict],
                         or len(str(value)) > 500:
                     raise McpAuthError(
                         f"CLI 认证声明的环境变量 {name} 的值要是不超过 500 字的标量")
-            cfg["env"] = {str(k): str(v) for k, v in env.items()}
+            cfg["loginEnv"] = {str(k): str(v) for k, v in env.items()}
         if not str(cfg.get("loginCommand") or "").strip():
             raise McpAuthError("CLI 托管认证必须声明登录命令（loginCommand）")
         if not str(cfg.get("statusCommand") or "").strip():
@@ -939,9 +940,10 @@ def _cli_path_extra(cfg: dict) -> str:
 
 
 def _cli_env(cfg: dict) -> dict:
-    """声明要导出的环境变量：沙箱里没有本机 keychain，认证目录（DWS_CONFIG_DIR）、
-    渠道码（DWS_CHANNEL）这类只能显式给，否则装好了、状态命令却读到另一个空配置目录。"""
-    raw = cfg.get("env")
+    """声明跑登录/状态命令前要导出的环境变量：沙箱里没有本机 keychain，认证目录
+    （DWS_CONFIG_DIR）、渠道码（DWS_CHANNEL）这类只能显式给，否则装好了、状态命令
+    却读到另一个空配置目录。与子进程注入用的 env 是两个不同的东西。"""
+    raw = cfg.get("loginEnv")
     if not isinstance(raw, dict):
         return {}
     return {str(k): str(v) for k, v in raw.items() if _ENV_NAME_RE.fullmatch(str(k))}
@@ -965,7 +967,7 @@ def _cli_ctx_head(ctx: dict) -> str:
     「登录确实成了、状态命令却 command not found」——判据永远对不上，最难查的那种。
     """
     path_extra = str(ctx.get("pathExtra") or "").strip() or _CLI_PATH_EXTRA
-    env = ctx.get("env")
+    env = ctx.get("loginEnv")
     return _cli_shell_head(path_extra, env if isinstance(env, dict) else {})
 
 
@@ -1107,7 +1109,7 @@ async def start_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
     await redis_client.set(_cli_key(row.id, user_id), {
         "base": base, "ttl": ttl,
         # 执行环境随会话存一份：后面的探针/取 token 命令是新 shell，得原样回放
-        "pathExtra": _cli_path_extra(cfg), "env": _cli_env(cfg),
+        "pathExtra": _cli_path_extra(cfg), "loginEnv": _cli_env(cfg),
         "domain": str(cfg.get("authUrlDomain") or "").strip(),
         "statusCommand": str(cfg.get("statusCommand") or "").strip(),
         "statusMatch": str(cfg.get("statusMatch") or "").strip(),
@@ -1317,12 +1319,12 @@ def public_config(cfg: Optional[dict]) -> dict:
     out = dict(cfg or {})
     out["hasClientSecret"] = bool(str(out.get("clientSecret") or "").strip())
     out.pop("clientSecret", None)
-    # CLI 的 env 里同样可能塞机密（DWS_CLIENT_SECRET 一类）：按键名判，命中的值脱敏，
+    # CLI 的 loginEnv 里同样可能塞机密（DWS_CLIENT_SECRET 一类）：按键名判，命中的值脱敏，
     # 回写时由 mcp_service 按库里旧值补回（见 ENV_MASK）
-    env = out.get("env")
+    env = out.get("loginEnv")
     if isinstance(env, dict):
-        out["env"] = {k: (ENV_MASK if _ENV_SECRET_RE.search(str(k)) and str(v).strip() else v)
-                      for k, v in env.items()}
+        out["loginEnv"] = {k: (ENV_MASK if _ENV_SECRET_RE.search(str(k)) and str(v).strip() else v)
+                           for k, v in env.items()}
     return out
 
 
