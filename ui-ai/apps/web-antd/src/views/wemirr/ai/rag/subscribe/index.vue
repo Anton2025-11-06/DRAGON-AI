@@ -6,11 +6,11 @@
  * - 主区一张订阅列表（增删改查 + 启停）；
  * - 「新建/编辑」弹窗里配：开放哪些知识库（按 use ACL 过滤）、暴露方式（REST/MCP）、
  *   策略模式（固定策略 FIXED / 允许调用方传参 CUSTOM）与检索策略、每分钟限流；
- * - 「详情」抽屉展示明文 token（不过期、可随时查看）与拼好的 REST / MCP 调用地址，
- *   一键复制，并给一段可粘贴的调用示例；地址前缀（IP / 端口）可以在抽屉里手填，留空则按
- *   「后端识别的对外地址 > 当前页面 origin」择优（后端在容器里看到的是 172.18.0.x:9002，
- *   既出不了宿主机也不是对外端口，不能用），改完下面所有地址与示例同步刷新；
- *   抽屉底部还能直接调 REST 两个接口与 MCP 握手/取工具（见 DebugPanel.vue）。
+ * - 「详情」抽屉分三个页签：基础信息（token / 限流 / 开放库与入参）、RESTful 接口、
+ *   MCP 服务；后两个页签上半屏是可直接复制的调用地址（host:port 取后端识别的对外
+ *   地址，认不出就用浏览器地址栏那一份——容器里的 172.18.0.x:9002 不能用），
+ *   curl 与客户端配置默认收起，下半屏就是在线调试：REST 页签调两个接口，MCP 页签
+ *   一个按钮跑完握手→取工具→kb_search（见 RestDebug.vue / McpDebug.vue）。
  *
  * 真正对外暴露的调用线（POST /api/rag/subscription-retrieve 与 MCP /api/rag/mcp*）都
  * 统一经网关鉴权限流后转发到 service_rag，本页面只负责配置，不代替第三方发起调用。
@@ -18,12 +18,11 @@
 import type { KbOption } from '../doc/api';
 import type { KbSubResp, KbSubSaveReq, KbSubStrategy } from './api';
 
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 
 import { useAccess } from '@vben/access';
 
 import {
-  CopyOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
@@ -43,8 +42,11 @@ import {
   Radio,
   Select,
   Space,
+  Spin,
   Switch,
   Table,
+  TabPane,
+  Tabs,
   Tag,
   Textarea,
   Tooltip,
@@ -58,30 +60,21 @@ import {
   EXPOSE_REST,
   fetchChatModels,
   fetchRerankModels,
-  KbSubDetail,
-  KbSubOptions,
-  KbSubPage,
   KB_SCOPE_DISCOVER,
   KB_SCOPE_FIXED,
   KB_SCOPE_OPTIONS,
+  KbSubDetail,
+  KbSubOptions,
+  KbSubPage,
   RETRIEVE_MODE_OPTIONS,
   STRATEGY_CUSTOM,
   STRATEGY_FIXED,
   STRATEGY_MODE_OPTIONS,
   UpdateKbSub,
 } from './api';
-import {
-  backendBaseUrl,
-  composeBase,
-  loadBaseOverride,
-  pageOrigin,
-  pagePort,
-  resolveBase,
-  saveBaseOverride,
-  splitOrigin,
-  withBase,
-} from './call-urls';
-import DebugPanel from './DebugPanel.vue';
+import { backendBaseUrl, resolveBase, withBase } from './call-urls';
+import McpDebug from './McpDebug.vue';
+import RestDebug from './RestDebug.vue';
 
 const { hasPermission } = useAccess();
 const canList = computed(() => hasPermission('ai:kb:sub:list'));
@@ -151,10 +144,8 @@ const kbOptions = ref<KbOption[]>([]);
 const chatModelOptions = ref<any[]>([]);
 const rerankModelOptions = ref<any[]>([]);
 
-function emptyStrategy(): Required<
-  Pick<KbSubStrategy, 'top_k' | 'graph_depth' | 'graph_scale'>
-> &
-  KbSubStrategy {
+function emptyStrategy(): KbSubStrategy &
+  Required<Pick<KbSubStrategy, 'graph_depth' | 'graph_scale' | 'top_k'>> {
   return {
     retrieval_mode: 'HYBRID',
     top_k: 5,
@@ -171,14 +162,14 @@ function emptyStrategy(): Required<
 }
 
 const form = reactive<{
-  name: string;
   description: string;
+  exposeTypes: string[];
   kbIds: number[];
   kbScopeMode: string;
-  exposeTypes: string[];
-  strategyMode: string;
-  strategy: KbSubStrategy;
+  name: string;
   rateLimit: number;
+  strategy: KbSubStrategy;
+  strategyMode: string;
 }>({
   name: '',
   description: '',
@@ -250,7 +241,7 @@ function fillFromResp(row: KbSubResp) {
   form.exposeTypes = [...row.exposeTypes];
   form.strategyMode = row.strategyMode || STRATEGY_FIXED;
   // 后端策略键是 snake_case，回填时补齐缺省，避免编辑保存把没展示的字段清掉
-  form.strategy = { ...emptyStrategy(), ...(row.strategy || {}) };
+  form.strategy = { ...emptyStrategy(), ...row.strategy };
   form.rateLimit = row.rateLimit ?? 0;
   editingId.value = row.id;
 }
@@ -359,15 +350,28 @@ async function onDelete(row: KbSubResp) {
   }
 }
 
-// ==================== 四、详情抽屉（token + 调用地址 + 示例） ====================
+// ==================== 四、详情抽屉（三个页签：基础信息 / REST / MCP） ====================
 const detailOpen = ref(false);
 const detailLoading = ref(false);
 const detail = ref<KbSubResp | null>(null);
+const detailTab = ref('basic');
+// curl 与客户端配置默认收起：先让人看到地址与调试入口，示例是要时才展开的次要信息
+const curlOpen = ref(false);
+const mcpConfigOpen = ref(false);
+const exposesRest = computed(() =>
+  Boolean(detail.value?.exposeTypes?.includes(EXPOSE_REST)),
+);
+const exposesMcp = computed(() =>
+  Boolean(detail.value?.exposeTypes?.includes(EXPOSE_MCP)),
+);
 
 async function openDetailById(id: number) {
   detailOpen.value = true;
   detailLoading.value = true;
   detail.value = null;
+  detailTab.value = 'basic';
+  curlOpen.value = false;
+  mcpConfigOpen.value = false;
   try {
     detail.value = await KbSubDetail(id);
   } catch (error: any) {
@@ -415,62 +419,24 @@ const callableParams = computed(() => {
   return list;
 });
 
-const callableParamsHint = computed(() => {
-  const d = detail.value;
-  if (!d) return '';
-  const list = callableParams.value;
-  if (d.strategyMode !== STRATEGY_CUSTOM) {
-    return `调用侧只能传 ${list.join(' / ')}（检索参数都固化在订阅里）`;
-  }
-  const tail =
-    d.strategy?.rerank || d.strategy?.with_graph
-      ? '，其中 rerank / with_graph / graph_source_chunks 默认不启用，需显式传 true 才走那一路'
-      : '';
-  return `调用侧可传 ${list.join(' / ')}（数值越界会被夹到边界）${tail}`;
-});
+/** 基础信息页的三行枚举文本（地址与调试靠后台，文字越少越好） */
+const strategyModeLabel = computed(() =>
+  detail.value?.strategyMode === STRATEGY_FIXED ? '固定策略' : '自定义传参',
+);
+const kbScopeLabel = computed(() =>
+  detail.value?.kbScopeMode === KB_SCOPE_DISCOVER ? 'Agent 自选' : '指定知识库',
+);
+const rateLimitLabel = computed(() =>
+  detail.value && detail.value.rateLimit > 0
+    ? `${detail.value.rateLimit} 次/分钟`
+    : '不限',
+);
 
 /**
- * 对外调用地址的 base 择优（后端 build_call_urls 拼的那份很可能是容器地址）：
- * 手动填写 > 后端识别出的对外地址（且不像容器内部地址）> 当前页面入口。
- * 第三条是关键：浏览器地址栏里的 host:port（就是网关对外那个入口，例如 :12345）
- * 本来就是第三方能用的地址，而容器里的 172.18.0.x:9002 出不了宿主机。
- *
- * 手填不做「一个自由文本框」：要的是 IP/域名 与 端口 两格，填完实时生效（不点应用），
- * 下面预览直接给出拼好的完整地址——用户要确认的就是这一条能不能递给第三方。
+ * 展示与调试用的 base：后端能认出对外地址就用它的，否则用浏览器地址栏那一份。
+ * 容器里的 172.18.0.x:9002 既出不了宿主机也不是对外端口，不能直接给用户复制。
  */
-const pageBase = ref(pageOrigin());
-const pageSplit = splitOrigin(pageOrigin());
-const pageDefaultPort = ref(pagePort());
-const storedBase = splitOrigin(loadBaseOverride());
-const baseHost = ref(storedBase.host);
-const basePort = ref<number | undefined>(
-  storedBase.port ? Number(storedBase.port) : undefined,
-);
-
-const manualBase = computed(() =>
-  composeBase(baseHost.value, basePort.value ?? pageDefaultPort.value),
-);
-// 填了 IP 但拼不出合法地址：不能静默沿用旧值，得让用户知道下面那几条还是原来的地址
-const invalidManual = computed(
-  () => Boolean(baseHost.value.trim()) && !manualBase.value,
-);
-
-const effectiveBase = computed(() =>
-  resolveBase(backendBaseUrl(detail.value), manualBase.value, pageBase.value),
-);
-
-const BASE_SOURCE_LABEL: Record<string, string> = {
-  manual: '手动填写',
-  backend: '后端按请求头识别',
-  page: '当前页面入口',
-};
-const baseSourceLabel = computed(
-  () =>
-    BASE_SOURCE_LABEL[effectiveBase.value.source] || effectiveBase.value.source,
-);
-
-// 手填值只为了改展示地址，本机记住就行（不是订阅配置，不写库）
-watch([baseHost, basePort], () => saveBaseOverride(manualBase.value));
+const effectiveBase = computed(() => resolveBase(backendBaseUrl(detail.value)));
 
 const displayRestUrl = computed(() =>
   withBase(detail.value?.restUrl, effectiveBase.value.base),
@@ -484,26 +450,6 @@ const displayMcpStreamUrl = computed(() =>
 const displayMcpSseUrl = computed(() =>
   withBase(detail.value?.mcpUrls?.sse, effectiveBase.value.base),
 );
-
-/** 预览行：拿不到 REST 地址（这条订阅没开 REST）时用固定路径拼一份，保证端口看得见 */
-const previewRestUrl = computed(() =>
-  withBase(
-    detail.value?.restUrl || '/api/rag/subscription-retrieve',
-    effectiveBase.value.base,
-  ),
-);
-
-function usePageBase() {
-  baseHost.value = pageSplit.host;
-  basePort.value = pageSplit.port ? Number(pageSplit.port) : undefined;
-  message.success(`已改用当前页面入口 ${manualBase.value}`);
-}
-
-function clearBaseOverride() {
-  baseHost.value = '';
-  basePort.value = undefined;
-  message.success('已恢复自动判定');
-}
 
 const restExample = computed(() => {
   const d = detail.value;
@@ -543,7 +489,7 @@ const mcpConfig = computed(() => {
   } else if (sse) {
     items['kb-subscription'] = { url: sse, transport: 'sse' };
   }
-  return Object.keys(items).length
+  return Object.keys(items).length > 0
     ? JSON.stringify({ mcpServers: items }, null, 2)
     : '';
 });
@@ -605,9 +551,9 @@ onMounted(() => {
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'kbNames'">
             <Space :size="4" wrap>
-              <Tag v-if="record.kbScopeMode === 'DISCOVER'" color="cyan"
-                >Agent 自选</Tag
-              >
+              <Tag v-if="record.kbScopeMode === 'DISCOVER'" color="cyan">
+                Agent 自选
+              </Tag>
               <Tag
                 v-for="(n, i) in (record.kbNames || []).slice(0, 3)"
                 :key="i"
@@ -971,182 +917,150 @@ onMounted(() => {
       </div>
     </Modal>
 
-    <!-- 详情抽屉：token + 调用地址 + 示例 -->
+    <!-- 详情抽屉：基础信息 / RESTful 接口 / MCP 服务 三个页签 -->
     <Drawer
       v-model:open="detailOpen"
-      title="订阅详情与调用方式"
-      width="min(720px, 96vw)"
+      title="订阅详情"
+      width="min(760px, 96vw)"
       placement="right"
     >
-      <template v-if="detail">
-        <section class="detail-block">
-          <h3>{{ detail.name }}</h3>
-          <p class="detail-sub">
-            {{ detail.description || '（无备注）' }}
+      <Spin v-if="detailLoading" class="detail-spin" />
+      <Tabs
+        v-else-if="detail"
+        v-model:active-key="detailTab"
+        class="detail-tabs"
+        size="small"
+      >
+        <TabPane key="basic" tab="基础信息">
+          <div class="detail-head">
+            <h3>{{ detail.name }}</h3>
+            <Tag v-if="exposesRest" color="blue">REST</Tag>
+            <Tag v-if="exposesMcp" color="purple">MCP</Tag>
+          </div>
+          <p v-if="detail.description" class="detail-sub">
+            {{ detail.description }}
           </p>
-          <div class="detail-meta">
-            <div>
-              <span>策略模式</span
-              ><strong>{{
-                detail.strategyMode === 'FIXED' ? '固定策略' : '自定义传参'
-              }}</strong>
-            </div>
-            <div>
-              <span>知识库范围</span
-              ><strong>{{
-                detail.kbScopeMode === 'DISCOVER' ? 'Agent 自选' : '指定知识库'
-              }}</strong>
-            </div>
-            <div>
-              <span>限流/次分</span
-              ><strong>{{
-                detail.rateLimit > 0 ? detail.rateLimit : '不限'
-              }}</strong>
-            </div>
-            <div>
-              <span>累计调用</span><strong>{{ detail.totalCalls }}</strong>
-            </div>
-          </div>
-          <div class="detail-meta">
-            <div>
-              <span>创建时间</span
-              ><strong>{{ detail.createTime || '—' }}</strong>
-            </div>
-          </div>
-          <div class="kb-line">
-            <span>开放知识库：</span>
-            <Space :size="4" wrap>
-              <Tag v-for="(n, i) in detail.kbNames" :key="i">{{ n }}</Tag>
-            </Space>
-          </div>
-        </section>
-
-        <section class="detail-block">
-          <div class="field-title">订阅 Token（不过期，可随时查看）</div>
           <div class="copy-row">
+            <span class="url-tag">Token</span>
             <Input :value="detail.subToken" readonly />
-            <Button @click="copyText(detail.subToken)">
-              <template #icon><CopyOutlined /></template>
-              复制
-            </Button>
+            <Button @click="copyText(detail.subToken)">复制</Button>
           </div>
-        </section>
+          <div class="meta-grid">
+            <div class="meta-item">
+              <span class="meta-k">策略模式</span>
+              <span class="meta-v">{{ strategyModeLabel }}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">知识库范围</span>
+              <span class="meta-v">{{ kbScopeLabel }}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">限流/分钟</span>
+              <span class="meta-v">{{ rateLimitLabel }}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">累计调用</span>
+              <span class="meta-v">{{ detail.totalCalls }}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">最近调用</span>
+              <span class="meta-v">{{ detail.lastUsedTime || '—' }}</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">创建时间</span>
+              <span class="meta-v">{{ detail.createTime || '—' }}</span>
+            </div>
+          </div>
+          <div class="meta-list">
+            <div class="meta-item">
+              <span class="meta-k">开放知识库</span>
+              <Space :size="4" wrap>
+                <Tag v-for="(n, i) in detail.kbNames" :key="i">{{ n }}</Tag>
+                <span
+                  v-if="(detail.kbNames || []).length === 0"
+                  class="more-hint"
+                >
+                  —
+                </span>
+              </Space>
+            </div>
+            <div class="meta-item">
+              <span class="meta-k">开放入参</span>
+              <Space :size="4" wrap>
+                <Tag v-for="p in callableParams" :key="p" class="param-tag">
+                  {{ p }}
+                </Tag>
+              </Space>
+            </div>
+          </div>
+        </TabPane>
 
-        <section class="detail-block">
-          <div class="field-title">对外调用地址（IP / 端口）</div>
-          <div class="copy-row">
-            <span class="url-tag">地址前缀</span>
-            <Input
-              v-model:value="baseHost"
-              placeholder="宿主机公网 IP / 内网 IP / 域名"
-              style="max-width: 240px"
-              allow-clear
-            />
-            <InputNumber
-              v-model:value="basePort"
-              :min="1"
-              :max="65535"
-              :placeholder="pageDefaultPort || '12345'"
-              style="width: 110px"
-            />
-            <Button size="small" @click="usePageBase">用页面地址</Button>
-            <Button size="small" @click="clearBaseOverride">恢复自动</Button>
-          </div>
-          <div class="base-preview">{{ previewRestUrl }}</div>
-          <p class="hint">
-            改完实时生效，下面几条 REST / MCP 地址与
-            curl、客户端配置都跟着变（只影响
-            本机展示与复制，不改订阅配置）。端口填对外入口那个（前端 nginx 的
-            UI_PORT，默认 12345），不是网关的 18000，更不是 rag 容器的 9002。
-          </p>
-          <p class="hint">
-            当前地址来自<b class="base-src">{{ baseSourceLabel }}</b
-            >；两格都留空即自动判定。 服务跑在 docker 网络里，后端自己看到的常是
-            172.18.0.x:9002 这种容器地址，
-            识别不了时直接走页面入口，不会再拿容器地址让人误拷；服务端也能用
-            <code>PUBLIC_BASE_URL</code> 写死一份。
-          </p>
-          <p v-if="invalidManual" class="hint base-error">
-            这个 IP / 域名拼不出合法地址，上面仍是自动判定的结果。
-          </p>
-        </section>
-
-        <section
-          v-if="detail.exposeTypes.includes('REST')"
-          class="detail-block"
-        >
-          <div class="field-title">
-            REST 接口（POST，token 走请求头 X-Sub-Token）
-          </div>
+        <TabPane key="rest" tab="RESTful 接口" :disabled="!exposesRest">
           <div class="copy-row">
             <span class="url-tag">检索</span>
             <Input :value="displayRestUrl" readonly />
-            <Button @click="copyText(displayRestUrl)">
-              <template #icon><CopyOutlined /></template>
-              复制
-            </Button>
+            <Button @click="copyText(displayRestUrl)">复制</Button>
           </div>
           <div v-if="displayRestListUrl" class="copy-row">
             <span class="url-tag">库列表</span>
             <Input :value="displayRestListUrl" readonly />
-            <Button @click="copyText(displayRestListUrl)">
-              <template #icon><CopyOutlined /></template>
-              复制
+            <Button @click="copyText(displayRestListUrl)">复制</Button>
+          </div>
+          <div class="link-row">
+            <Button size="small" type="link" @click="curlOpen = !curlOpen">
+              {{ curlOpen ? '收起 curl 示例' : '查看 curl 示例' }}
             </Button>
+            <span class="hint">token 走请求头 X-Sub-Token</span>
           </div>
-          <p class="hint">
-            先 GET
-            <code>subscription-kb-list</code> 拿有权知识库（id/名称/用途边界），
-            再 POST <code>subscription-retrieve</code> 检索（与 MCP 同款）。{{
-              callableParamsHint
-            }}。 回执里的
-            <code>effectiveMode</code>
-            会回本轮实际生效的策略模式、能力开关与参数值，
-            没被认的入参（含越界的 kb_ids）逐条写在 <code>warnings</code> 里。
-          </p>
-          <pre v-if="restListExample" class="code-block">{{
-            restListExample
-          }}</pre>
-          <pre v-if="restExample" class="code-block">{{ restExample }}</pre>
-        </section>
+          <template v-if="curlOpen">
+            <pre v-if="restListExample" class="code-block">{{
+              restListExample
+            }}</pre>
+            <pre v-if="restExample" class="code-block">{{ restExample }}</pre>
+          </template>
 
-        <section v-if="detail.exposeTypes.includes('MCP')" class="detail-block">
-          <div class="field-title">
-            MCP 服务（SSE / Streamable HTTP，经网关转发）
-          </div>
+          <div class="field-title">在线调试</div>
+          <RestDebug
+            :detail="detail"
+            :callable-params="callableParams"
+            :base-url="effectiveBase.base"
+          />
+        </TabPane>
+
+        <TabPane key="mcp" tab="MCP 服务" :disabled="!exposesMcp">
           <div v-if="displayMcpStreamUrl" class="copy-row">
             <span class="url-tag">Streamable</span>
             <Input :value="displayMcpStreamUrl" readonly />
-            <Button @click="copyText(displayMcpStreamUrl)">
-              <template #icon><CopyOutlined /></template>
-              复制
-            </Button>
+            <Button @click="copyText(displayMcpStreamUrl)">复制</Button>
           </div>
           <div v-if="displayMcpSseUrl" class="copy-row">
             <span class="url-tag">SSE</span>
             <Input :value="displayMcpSseUrl" readonly />
-            <Button @click="copyText(displayMcpSseUrl)">
-              <template #icon><CopyOutlined /></template>
-              复制
-            </Button>
+            <Button @click="copyText(displayMcpSseUrl)">复制</Button>
           </div>
-          <p class="hint">
-            token 优先走请求头 <code>X-Sub-Token</code>，亦可内嵌在 URL 的
-            <code>?token=</code>。 MCP 客户端暴露
-            <code>list_knowledge_bases</code>（列出有权知识库与用途边界）与
-            <code>kb_search</code>；<code>kb_search</code>
-            的工具入参按这条订阅的配置动态裁剪： {{ callableParamsHint }}。
-          </p>
-          <pre v-if="mcpConfig" class="code-block">{{ mcpConfig }}</pre>
-        </section>
+          <div class="link-row">
+            <Button
+              size="small"
+              type="link"
+              @click="mcpConfigOpen = !mcpConfigOpen"
+            >
+              {{
+                mcpConfigOpen
+                  ? '收起客户端配置'
+                  : '查看 mcpServers 配置（直接粘贴）'
+              }}
+            </Button>
+            <span class="hint">暴露 list_knowledge_bases 与 kb_search</span>
+          </div>
+          <pre v-if="mcpConfigOpen && mcpConfig" class="code-block">{{
+            mcpConfig
+          }}</pre>
 
-        <DebugPanel
-          :detail="detail"
-          :callable-params="callableParams"
-          :debug-base="effectiveBase.base"
-        />
-      </template>
-      <Empty v-else-if="!detailLoading" description="没有详情数据" />
+          <div class="field-title">在线调试</div>
+          <McpDebug :detail="detail" :base-url="effectiveBase.base" />
+        </TabPane>
+      </Tabs>
+      <Empty v-else description="没有详情数据" />
     </Drawer>
   </div>
 </template>
@@ -1313,47 +1227,76 @@ onMounted(() => {
   align-items: flex-start;
 }
 
-.detail-block {
-  margin-bottom: 20px;
+.detail-spin {
+  display: flex;
+  justify-content: center;
+  padding: 48px 0;
 }
 
-.detail-block h3 {
-  margin: 0 0 4px;
+.detail-tabs :deep(.ant-tabs-nav) {
+  margin-bottom: 14px;
+}
+
+.detail-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.detail-head h3 {
+  margin: 0;
 }
 
 .detail-sub {
   color: #888;
-  margin-bottom: 12px;
+  font-size: 12px;
+  margin: 2px 0 12px;
 }
 
-.detail-meta {
+/* 基础信息做成「键左值右」的卡片网格，比整段文字快得多 */
+.meta-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
-  margin-bottom: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin-bottom: 10px;
 }
 
-.detail-meta > div {
+.meta-list {
   display: flex;
-  justify-content: space-between;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.meta-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   background: #fafafa;
   padding: 6px 10px;
   border-radius: 6px;
 }
 
-.detail-meta span {
+.meta-k {
+  min-width: 62px;
   color: #888;
+  font-size: 12px;
 }
 
-.kb-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.meta-v {
+  color: #1f2329;
+  font-weight: 500;
+}
+
+.param-tag {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
 }
 
 .field-title {
   font-weight: 600;
-  margin-bottom: 8px;
+  margin: 16px 0 8px;
+  padding-top: 12px;
+  border-top: 1px dashed #e5e7eb;
 }
 
 .copy-row {
@@ -1363,33 +1306,23 @@ onMounted(() => {
   margin-bottom: 8px;
 }
 
+/* curl / 客户端配置这种次要信息收在行内链接后，不挤占主视线 */
+.link-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.link-row .hint {
+  margin: 0;
+}
+
 .url-tag {
-  min-width: 76px;
+  min-width: 62px;
   font-size: 12px;
   color: #555;
-}
-
-/* 地址来源标注：用户需要知道眼前这条地址是谁定的，不然不敢直接复制给第三方 */
-.base-src {
-  color: #1677ff;
-  font-weight: 600;
-  margin: 0 2px;
-}
-
-/* 手填后的完整地址预览：一眼能看清递出去的就是这一条 */
-.base-preview {
-  margin: 2px 0 6px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: #f5f7fa;
-  border: 1px solid #ebedf0;
-  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
-  font-size: 12px;
-  word-break: break-all;
-}
-
-.base-error {
-  color: #e5484d;
 }
 
 .code-block {

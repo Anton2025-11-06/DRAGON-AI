@@ -8,19 +8,13 @@
  * 于是分工是：
  * - 后端只在能确定对外地址时（PUBLIC_BASE_URL 或 X-Forwarded-Host）才回绝对地址，
  *   认不出就回相对路径（见 kb_subscription_router._base_url）；
- * - 前端按「手动填写 > 后端对外地址 > 当前页面 origin」择优重建，端口自然跟着入口走；
- * - 手动填写口留给 nginx 前面还有一层 LB、或要替别人的机器复制地址的场景。
- * - 手填口拆成「IP/域名 + 端口」两格（composeBase/splitOrigin）：运维只会填
- *   `8.146.233.56` + `12345`，不应该要求他们拼出合法 URL。
+ * - 前端按「后端对外地址 > 当前页面 origin」择优重建，端口自然跟着入口走。
  *
- * 调试一律走当前页面 origin（同源）：订阅入口本身就在 /api/** 下，跨源 fetch 会被
- * 浏览器的 CORS 拦掉（网关与 MCP 子应用都不发 CORS 头），同源既跑得通，又正好把
- * 「nginx → 网关鉴权限流 → service_rag」这条真实链路整条验一遍。
+ * 调试与展示用同一份 base：页面本身就在 /api/** 下，同源 fetch 不会被浏览器的 CORS
+ * 拦掉（网关与 MCP 子应用都不发 CORS 头），同源这一枪同时把
+ * 「nginx → 网关鉴权限流 → service_rag」整条真实链路验一遍。
  */
 import type { KbSubResp } from './api';
-
-/** 手填地址的持久化键（清掉即回到自动判定） */
-export const BASE_OVERRIDE_KEY = 'ai-rag-kb-sub-base-override';
 
 /**
  * 容器内部端口：与 common_constants.constant 里的 SERVICE_*_PORT 对应。
@@ -40,58 +34,6 @@ const INTERNAL_PORTS = new Set([
 export function pageOrigin(): string {
   if (typeof window === 'undefined') return '';
   return window.location?.origin || '';
-}
-
-function parseOrigin(origin: string): null | URL {
-  try {
-    return new URL(origin);
-  } catch {
-    return null;
-  }
-}
-
-/** 当前页面用的协议（https 部署时手填地址不要退回 http） */
-export function pageProtocol(): string {
-  return (parseOrigin(pageOrigin())?.protocol || 'http:').replace(':', '');
-}
-
-/** 当前页面端口（nginx 的 UI_PORT，例如 12345；默认端口 80/443 时回空串） */
-export function pagePort(): string {
-  const u = parseOrigin(pageOrigin());
-  if (!u) return '';
-  return u.port || String(u.protocol === 'https:' ? 443 : 80);
-}
-
-/** 把一个 origin 拆回「IP/域名 + 端口」两格，供面板回填（默认端口 80/443 也显式给出来） */
-export function splitOrigin(origin: string): { host: string; port: string } {
-  const u = parseOrigin(origin || '');
-  if (!u) return { host: '', port: '' };
-  return {
-    host: u.hostname,
-    port: u.port || String(u.protocol === 'https:' ? 443 : 80),
-  };
-}
-
-/**
- * 把「IP/域名 + 端口」两格拼成一个 base：用户要的是 http://<网关>:12345 这种形态，
- * 而不是一个需要自己记得补 http:// 与冒号的自由文本框。
- * 端口留空时用当前页面的端口（能打开这个页面，说明这个端口就是对外入口）；
- * IP 留空回空串 = 不覆盖，交给自动判定。
- */
-export function composeBase(
-  host?: string,
-  port?: null | number | string,
-): string {
-  const raw = String(host || '').trim();
-  if (!raw) return '';
-  const scheme = /^[a-z][a-z\d+.-]*:\/\//i.test(raw)
-    ? ''
-    : `${pageProtocol() || 'http'}://`;
-  // 已在 IP 里写了 :port 就不再用端口格覆盖它
-  const hasPort = /:\d+$/.test(raw.replace(/\/$/, '')) || raw.includes(']');
-  const tail = String(port ?? '').trim();
-  const hostPort = hasPort || !tail ? raw : `${raw.replace(/\/$/, '')}:${tail}`;
-  return normalizeOrigin(`${scheme}${hostPort}`);
 }
 
 /** 是否绝对 http(s) 地址（相对的 /api/... 要走页面 origin） */
@@ -140,43 +82,22 @@ export function isInternalOrigin(origin: string): boolean {
   return false;
 }
 
-/**
- * 归一用户手填的地址：允许 `8.146.233.56:12345`、`http://x:12345/`、`https://ai.x.com/path`
- * 这几种写法，统一成 `protocol://host[:port]`；填得不像地址就回空串（当作没填）。
- */
-export function normalizeOrigin(input?: null | string): string {
-  const raw = String(input || '').trim();
-  if (!raw) return '';
-  const candidate = /^[a-z][a-z\d+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
-  try {
-    const u = new URL(candidate);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-    if (!u.hostname) return '';
-    return u.origin;
-  } catch {
-    return '';
-  }
-}
-
-export type BaseSource = 'backend' | 'manual' | 'page';
+export type BaseSource = 'backend' | 'page';
 
 /**
- * 择优定出对外地址的 base，并给出它是怎么来的（页面要如实标注，
- * 否则用户不知道眼前这条地址到底是谁定的）。
+ * 定出对外地址的 base：后端能认出对外地址就用它的，
+ * 否则用浏览器地址栏那一份（能打开这个页面，说明这个 host:port 就是对外入口）。
  */
 export function resolveBase(
   backendUrl: string,
-  override: string,
   page = pageOrigin(),
 ): { base: string; source: BaseSource } {
-  const manual = normalizeOrigin(override);
-  if (manual) return { base: manual, source: 'manual' };
   const fromBackend = absoluteOrigin(backendUrl);
   if (fromBackend && !isInternalOrigin(fromBackend))
     return { base: fromBackend, source: 'backend' };
   if (page) return { base: page, source: 'page' };
   // 连页面 origin 都拿不到（SSR 预览之类）：只能退回后端给的那份，哪怕是容器地址
-  return { base: absoluteOrigin(backendUrl), source: 'backend' };
+  return { base: fromBackend, source: 'backend' };
 }
 
 /** 把后端给的地址换成指定 base：绝对地址只换 origin（路径与 query 都留着），相对地址直接前缀 */
@@ -202,25 +123,6 @@ export function backendBaseUrl(detail?: KbSubResp | null): string {
     detail.mcpUrls?.sse ||
     ''
   );
-}
-
-/** 手填地址读写（localStorage，读失败当作没填） */
-export function loadBaseOverride(): string {
-  try {
-    return localStorage.getItem(BASE_OVERRIDE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function saveBaseOverride(value: string): void {
-  try {
-    const normalized = normalizeOrigin(value);
-    if (normalized) localStorage.setItem(BASE_OVERRIDE_KEY, normalized);
-    else localStorage.removeItem(BASE_OVERRIDE_KEY);
-  } catch {
-    // 隐私模式/配额满都不该影响主流程
-  }
 }
 
 // ==================== 调试通道：REST ====================
