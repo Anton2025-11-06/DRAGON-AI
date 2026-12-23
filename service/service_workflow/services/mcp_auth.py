@@ -902,8 +902,10 @@ async def poll_device(row: McpServer, user_id: int) -> dict:
         return {"status": "pending", "authorized": False, "interval": interval}
     if error == "slow_down":
         interval += 5
+        # 必须带上刚写入的 lastPoll：用轮询前的旧 ctx 重写会把节流时间戳洗掉，
+        # 下一轮立刻再打 token 端点，持续违反 slow_down 会被 IdP 吊销 device_code
         await redis_client.set(_device_key(row.id, user_id),
-                               {**ctx, "interval": interval}, expire=ttl)
+                               {**ctx, "lastPoll": now, "interval": interval}, expire=ttl)
         return {"status": "slow_down", "authorized": False, "interval": interval}
     await redis_client.delete(_device_key(row.id, user_id))
     if error in ("expired_token", "invalid_grant"):
@@ -1344,9 +1346,14 @@ async def _refresh(row: McpServer, cred: McpCredential, cfg: dict) -> Optional[d
     payload = {
         "grant_type": "refresh_token", "refresh_token": cred.refresh_token,
         "client_id": client_id, "client_secret": str(cfg.get("clientSecret") or ""),
-        # 续期也要带 resource：不带时部分网关会发一个 audience 缺省的 token
-        "resource": str(cfg.get("resource") or row.url or ""),
     }
+    # resource 与 start_oauth 同一套口径：显式 resource=false（钉钉一类见了就报参数非法）
+    # 时绝不能带——这里漏判的话会变成「初次授权成功、一小时后续期必 400」
+    resource_cfg = cfg.get("resource")
+    resource = "" if resource_cfg is False else str(resource_cfg or row.url or "")
+    if resource:
+        # 续期也要带 resource：不带时部分网关会发一个 audience 缺省的 token
+        payload["resource"] = resource
     try:
         return await _post_token(cfg.get("tokenUrl") or meta.get("tokenEndpoint") or "",
                                  payload, auth=_basic_auth(cfg, client_id), cfg=cfg)
@@ -1619,7 +1626,7 @@ async def auth_status(row: McpServer, user_id: int) -> dict:
     if cred is None:
         return out
     out["authorized"] = cred.status == CRED_ACTIVE and not _is_expired(cred.expires_at)
-    out["expired"] = cred.status == CRED_EXPIRED or bool(cred.expires_at) \
+    out["expired"] = cred.status == CRED_EXPIRED or bool(cred.expires_at) \x
         and cred.expires_at <= _now()
     out["expiresAt"] = _ts(cred.expires_at)
     out["canRefresh"] = bool(cred.refresh_token)
