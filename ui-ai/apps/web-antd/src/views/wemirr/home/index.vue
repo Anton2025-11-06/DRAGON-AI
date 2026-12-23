@@ -25,12 +25,14 @@ import {
   CloseOutlined,
   CloudDownloadOutlined,
   CloudUploadOutlined,
+  CopyOutlined,
   DatabaseOutlined,
   DeleteOutlined,
   DoubleLeftOutlined,
   DoubleRightOutlined,
   EditOutlined,
   ExclamationCircleOutlined,
+  ExportOutlined,
   FileTextFilled,
   FolderFilled,
   HolderOutlined,
@@ -50,8 +52,13 @@ import {
 import { message } from 'ant-design-vue';
 
 import { getTraceId } from '#/api/request';
+import { copyToClipboard } from '#/utils/clipboard';
 
-import { AuthStatus as fetchMcpAuthStatus } from '../ai/agent/mcp/api';
+import {
+  CliAuthLogout as fetchCliAuthLogout,
+  AuthRevoke as fetchMcpAuthRevoke,
+  AuthStatus as fetchMcpAuthStatus,
+} from '../ai/agent/mcp/api';
 import MarkdownRenderer from '../ai/workflow/components/debug/MarkdownRenderer.vue';
 import * as api from './api';
 import ComposerEditor from './ComposerEditor.vue';
@@ -63,6 +70,20 @@ const McpAuthModal = defineAsyncComponent(
 
 /** 时间线片段：assistant 消息按到达顺序拆成思考/工具/文本/提醒四类块，各自可折叠 */
 type Segment =
+  | {
+      /** 那一次自动开成了没有：没开成才在卡片顶部补一句「请点打开」 */
+      autoOk?: boolean;
+      /** 本轮已试过自动开第一个链接（成不成只试这一次，后续累积帧不再抢窗口） */
+      autoTried?: boolean;
+      id: string;
+      kind: 'link';
+      /**
+       * 模型要用户去外部页面亲手完成一件事的链接（授权页/设备码/扫码）。
+       * 与 nudge 同为只活不落地：这类链接刷新时多半已失效，历史里不再造一张卡片，
+       * 而且链接本身已经在正文里了。
+       */
+      links: api.HarnessLink[];
+    }
   | { active?: boolean; id: string; kind: 'thinking'; text: string }
   | {
       arguments: string;
@@ -415,6 +436,7 @@ export default defineComponent({
     CloudDownloadOutlined,
     CloudUploadOutlined,
     ComposerEditor,
+    CopyOutlined,
     DatabaseOutlined,
     DeleteOutlined,
     DoubleLeftOutlined,
@@ -424,6 +446,7 @@ export default defineComponent({
     ExecutionTraceModal: defineAsyncComponent(
       () => import('./ExecutionTraceModal.vue'),
     ),
+    ExportOutlined,
     FileTextFilled,
     FolderFilled,
     HolderOutlined,
@@ -595,6 +618,9 @@ export default defineComponent({
     /** 正在实时核对认证状态的 MCP：一次没回来时不并发第二遍，也不让连点算成多次点击 */
     const mcpAuthProbing = reactive<Record<string, boolean>>({});
 
+    /** 正在登出的 MCP：同上，一条连接一次只让一份登出在飞（否则重入会把勾摘到一半） */
+    const mcpAuthRevoking = reactive<Record<string, boolean>>({});
+
     /**
      * 行内认证徽章：已认证也照样标出来——否则用户分不清「这条不用认证」与
      * 「这条我刚扫过」，更无从知道在这儿就能换账号。过期与从未认证分开说，
@@ -620,11 +646,19 @@ export default defineComponent({
     }
 
     /**
+     * 平台侧已登记着这份凭证（徽章为「已认证」）：重登与登出两个入口共用这一道闸门。
+     * 没认证过的人既没什么可撤，也不该看见「重新认证」——点整行本来就会弹扫码。
+     */
+    function mcpAuthorized(item?: api.HarnessOptionItem): boolean {
+      return mcpAuthBadge(item)?.tone === 'is-ok';
+    }
+
+    /**
      * 只有已认证才摆「重新认证」：没认证过的点整行就会弹扫码，再摆个按钮是多余的。
      * 而已认证那一条点整行是勾选，没有这个入口就再也换不了账号。
      */
     function mcpCanReauth(item?: api.HarnessOptionItem): boolean {
-      return mcpAuthBadge(item)?.tone === 'is-ok';
+      return mcpAuthorized(item);
     }
 
     /** 行 tooltip：两种状态下「点整行会发生什么」完全不同，得分别说清 */
@@ -668,6 +702,75 @@ export default defineComponent({
      */
     function startMcpReauth(id: number, name: string) {
       startMcpAuth(id, name, undefined, true);
+    }
+
+    /**
+     * 行内直接登出：不弹认证框，把这份登记撤掉就完事。
+     *
+     * 两条后端路按认证方式分：CLI 托管走 harness 的沙箱口（先清库，再在沙箱里跑该连接的
+     * logoutCommand，把厂商 CLI 自己那份登录态一起撤掉——否则页面上看着「已登出」，那个
+     * CLI 到下次认证前还认得这个人，同一份沙箱被别人接手就能接着用他的身份）；
+     * 其余四种走 workflow 的 AuthRevoke（本来就没有沙箱那一步）。
+     *
+     * CLI 那一路沙箱起不来时库已经清干净了，回执里的 logoutOk=false 只说明「还剩一半
+     * 没清」，所以那里转成 warning 把原因说尽，而不是报一句假的完全成功。
+     *
+     * 登完就把这条的勾摘掉：挂着一条用不了的工具，到发送时才报未认证更难查。
+     */
+    async function revokeMcpAuth(id: number, name: string, authType?: string) {
+      const key = String(id);
+      if (!id || mcpAuthRevoking[key]) return;
+      mcpAuthRevoking[key] = true;
+      const isCli = String(authType || '').toUpperCase() === 'CLI';
+      try {
+        // session_id 只为与 connect/poll 同一口径而传：沙箱按 PER_USER 归属（见
+        // sandbox_file_service 头注释），换一个会话登出也是打到认证时那一只
+        const ret: any = isCli
+          ? await fetchCliAuthLogout(
+              id,
+              sessionId.value ? String(sessionId.value) : '',
+            )
+          : await fetchMcpAuthRevoke(id);
+        // 正开着这条的认证弹窗：里面的二维码/链接随会话一起作废了，留着只会让人白扫
+        if (authModal.open && authModal.id === id) authModal.open = false;
+        // 认证完要补勾的那条也撤回：人都登出了，补挂等于挂一条必挂的连接
+        if (pendingMount?.key === key) pendingMount = null;
+        for (const list of [pickerSelected, commandSelectedMounts]) {
+          list.value = list.value.filter((item) => item.key !== key);
+        }
+        mountedItems.value = mountedItems.value.filter(
+          (item) => !(item.source === 'mcp' && item.key === key),
+        );
+        // 芯片得跟着摘：只改 mountedItems 不动输入框，框里会留下一枚没后端的芯片
+        syncComposerChips();
+        // authorized 只能问后端（token 是它存、到期也是它判），重拉一次把整列刷正确
+        await loadOptions('mcp');
+        if (isCli && ret?.logoutOk === false) {
+          message.warning(
+            ret?.logoutDeclared
+              ? `已登出「${name}」，但沙箱里那份登录态没撤掉：${
+                  String(ret.logoutError || '').trim() || '未说明原因'
+                }`
+              : `已登出「${name}」，这条连接没声明登出命令，沙箱里那份登录态要等下次认证时才撤`,
+          );
+        } else {
+          message.success(`已登出「${name}」，需要时重新认证即可`);
+        }
+      } catch (error: any) {
+        message.error(error?.message || '登出失败，请重试');
+      } finally {
+        mcpAuthRevoking[key] = false;
+      }
+    }
+
+    /**
+     * 登出确认文案：CLI 那一路多说一句「沙箱里那份也一起撤」，人才知道这是真退出
+     * 而不是只摘掉平台侧一行记录（两个入口共用，不让它们各自漂移）。
+     */
+    function mcpLogoutTip(name: string, authType?: string): string {
+      return String(authType || '').toUpperCase() === 'CLI'
+        ? `登出「${name}」？平台会清掉你的凭证，并在沙箱里退出该厂商 CLI。`
+        : `登出「${name}」？平台会清掉你在这条连接上的凭证。`;
     }
 
     /**
@@ -793,8 +896,12 @@ export default defineComponent({
       authLabel?: string;
       /** 徽章配色档位：与 MCP 选择框同一套（is-ok / is-warn / is-probing） */
       authTone?: string;
+      /** 认证方式原值（只 mcp 口有）：登出要据此分叉走不走沙箱 */
+      authType?: string;
       /** 已认证且可重登：行右侧单独摆「重新认证」，点行本身仍然只是勾选 */
       canReauth?: boolean;
+      /** 已认证且可登出：与重登同一道闸门，行右侧排在「重新认证」后面 */
+      canLogout?: boolean;
       description?: null | string;
       key: string;
       mount?: MountedItem;
@@ -854,8 +961,11 @@ export default defineComponent({
             needsAuth: source === 'mcp' && mcpNeedsAuth(item),
             authLabel: badge?.text || '',
             authTone: badge?.tone || '',
+            authType: item.authType,
             // 已认证才给重登入口：点整行是勾选，没有这个按钮就换不了账号
             canReauth: badge?.tone === 'is-ok',
+            // 登出与重登同闸门：都是「已认证才有得撤」，未认证那行两个按钮都不该出现
+            canLogout: badge?.tone === 'is-ok',
             mount: { key: String(item.id), name: item.name, source },
           };
         }),
@@ -2049,6 +2159,70 @@ export default defineComponent({
       msg.segments.push({ kind: 'mcp-auth', id: nextSegId(), mcps: list });
     }
 
+    /**
+     * 尽力把链接开进新窗口，开不了返回 false 交回卡片。
+     *
+     * 浏览器只认「用户手势那一刻」开的窗口，而这一帧是 SSE 异步送到的，手势早过期
+     * 了——所以自动打开只能是加分项，不能是主路径。navigator.userActivation 明确告诉我们
+     * 已不在激活窗口内就不去试（试了也只是被拦、地址栏挂个气泡）。AuthModal 那一路是
+     * 靠「点击时先占一只空白页」绕开的，这里学不了：发消息那刻还不知道本轮会不会有
+     * 链接，先开就是每轮留一个垃圾标签页。
+     */
+    function tryOpenExternal(url: string): boolean {
+      if (!url) return false;
+      const activation = (navigator as any).userActivation;
+      if (activation && activation.isActive === false) return false;
+      try {
+        const win = window.open(url, '_blank');
+        if (!win) return false;
+        // 断开反向导航：新页面不该拿得到我们这一页（与 rel=noopener 同效）
+        win.opener = null;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    /** 卡片上的「打开」：这一路跟着点击走，手势还在，正常情况下拦不住 */
+    function openLink(url: string) {
+      if (!tryOpenExternal(url)) {
+        message.warning('浏览器拦截了新窗口，请复制链接手动打开');
+      }
+    }
+
+    /** 设备码这种要手抄的场合，比选中复制省力；内网 http 部署下工具函数自会走兜底路径 */
+    async function copyLink(url: string) {
+      if (await copyToClipboard(url)) message.success('链接已复制');
+      else message.warning('复制失败，请手动选中复制');
+    }
+
+    /**
+     * 要用户去外部页面操作的链接（turn.links）：时间线上给一张可点卡片。
+     *
+     * worker 发的是累积快照，所以整表替换（同 artifacts 口径）。本轮只自动开第一条——
+     * 模型一次登记几条参考链接就刷屏开窗口是不可接受的，其余靠卡片上的按钮。后台会话
+     * 不抢窗口：用户没在看它，弹出来只会莫名（与 artifacts 自动预览同一个闸）。
+     */
+    function pushLinks(msg: ChatMsg, frame: api.HarnessFrame, sid: number) {
+      type LinkSeg = Extract<Segment, { kind: 'link' }>;
+      const list = (frame.links || []).filter((l) => !!l.url);
+      if (list.length === 0) return;
+      if (!msg.segments) msg.segments = [];
+      const hit = msg.segments.find((s) => s.kind === 'link');
+      if (hit && hit.kind === 'link') {
+        hit.links = list;
+      } else {
+        msg.segments.push({ id: nextSegId(), kind: 'link', links: list });
+      }
+      // 从数组里重读：推进 reactive 数组后拿到的才是代理，直接改刚 new 那个对象视图不刷
+      const seg = msg.segments.find((s) => s.kind === 'link') as
+        LinkSeg | undefined;
+      const first = list[0];
+      if (!seg || !first || seg.autoTried || sessionId.value !== sid) return;
+      seg.autoTried = true;
+      seg.autoOk = tryOpenExternal(first.url);
+    }
+
     /** 由落库字段合成时间线（历史行近似时序：思考 → 各工具 → 正文） */
     function legacyToSegments(row: api.HarnessMessage): Segment[] {
       const segs: Segment[] = [];
@@ -2223,6 +2397,11 @@ export default defineComponent({
             target.answered = false;
           }
           closeTurnStream(turnId);
+          break;
+        }
+        case 'turn.links': {
+          // 模型让用户去外部页面完成一步操作：卡片 + 本轮尽力自动开第一条
+          pushLinks(target, frame, sid);
           break;
         }
         case 'turn.mcp_auth': {
@@ -2781,6 +2960,10 @@ export default defineComponent({
       pickMcp,
       startMcpAuth,
       startMcpReauth,
+      revokeMcpAuth,
+      mcpAuthorized,
+      mcpAuthRevoking,
+      mcpLogoutTip,
       onMcpAuthSuccess,
       // 智能体 picker
       orchAgent,
@@ -2811,6 +2994,9 @@ export default defineComponent({
       openPreview,
       closePreview,
       downloadByPath,
+      // 待打开链接卡片（卡片上的两个按钮只能从 setup 返回才能在模板里用）
+      openLink,
+      copyLink,
       subSegments,
       atWorkspaceRoot,
       goWorkspaceRoot,
@@ -3006,6 +3192,53 @@ export default defineComponent({
                     @click="startMcpAuth(m.id, m.name)"
                   >
                     {{ m.expired ? '重新认证' : '去认证' }}
+                  </a-button>
+                </div>
+              </div>
+
+              <!-- 要用户去外部页面亲手完成的一步：卡片常驻，自动打开被拦时按钮与复制照样可用 -->
+              <div
+                v-else-if="seg.kind === 'link'"
+                class="hermes-seg hermes-links"
+              >
+                <div class="hermes-links-title">
+                  <ExportOutlined />
+                  <span>{{
+                    seg.autoOk
+                      ? '已在新窗口打开第一个链接，去那边完成这一步'
+                      : '需要你打开链接完成一步操作'
+                  }}</span>
+                </div>
+                <div
+                  v-if="seg.autoTried && !seg.autoOk"
+                  class="hermes-links-note"
+                >
+                  浏览器拦住了自动打开，点「打开」或复制链接手动访问
+                </div>
+                <div
+                  v-for="l in seg.links"
+                  :key="l.url"
+                  class="hermes-link-row"
+                >
+                  <div class="hermes-link-main">
+                    <a
+                      :href="l.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="hermes-link-name"
+                      :title="l.url"
+                    >
+                      {{ l.name }}
+                    </a>
+                    <span v-if="l.description" class="hermes-link-desc">{{
+                      l.description
+                    }}</span>
+                  </div>
+                  <a-button size="small" type="link" @click="openLink(l.url)">
+                    打开
+                  </a-button>
+                  <a-button size="small" type="text" @click="copyLink(l.url)">
+                    <template #icon><CopyOutlined /></template>
                   </a-button>
                 </div>
               </div>
@@ -3394,6 +3627,26 @@ export default defineComponent({
                 >
                   重新认证
                 </button>
+                <!-- 登出比走「重新认证」再关掉弹窗省事（那一步会拉起新一轮扫码）；
+                     CLI 那一路还会顺便在沙箱里退出厂商 CLI，确认文案里说清 -->
+                <span
+                  v-if="item.canLogout"
+                  class="hermes-command-item-logout"
+                  @click.stop
+                >
+                  <a-popconfirm
+                    cancel-text="取消"
+                    ok-text="登出"
+                    placement="top"
+                    :ok-button-props="{ danger: true }"
+                    :title="mcpLogoutTip(item.name, item.authType)"
+                    @confirm="
+                      revokeMcpAuth(Number(item.key), item.name, item.authType)
+                    "
+                  >
+                    <button type="button" tabindex="-1">登出</button>
+                  </a-popconfirm>
+                </span>
                 <CheckOutlined
                   v-if="isCommandItemSelected(item)"
                   class="hermes-command-item-checked"
@@ -3758,6 +4011,22 @@ export default defineComponent({
               >
                 重新认证
               </a-button>
+              <span
+                v-if="mcpAuthorized(t)"
+                class="hermes-picker-logout"
+                @click.stop
+              >
+                <a-popconfirm
+                  cancel-text="取消"
+                  ok-text="登出"
+                  placement="top"
+                  :ok-button-props="{ danger: true }"
+                  :title="mcpLogoutTip(t.name, t.authType)"
+                  @confirm="revokeMcpAuth(Number(t.id), t.name, t.authType)"
+                >
+                  <a-button danger size="small" type="link">登出</a-button>
+                </a-popconfirm>
+              </span>
             </div>
             <span>{{ t.type }} · {{ t.description || 'MCP 连接' }}</span>
           </div>
@@ -4693,8 +4962,9 @@ export default defineComponent({
         color: #1d4ed8;
       }
 
-      // 重登入口：行右侧的文字链，比按钮轻（一列几十行时不能抢名称与用途）
-      .hermes-command-item-reauth {
+      // 重登/登出两个入口：行右侧的文字链，比按钮轻（一列几十行时不能抢名称与用途）
+      .hermes-command-item-reauth,
+      .hermes-command-item-logout button {
         flex: none;
         padding: 0 4px;
         font-size: 12px;
@@ -4708,6 +4978,16 @@ export default defineComponent({
 
         &:hover {
           text-decoration: underline;
+        }
+      }
+
+      // 登出是撤掉凭证，标红与重登分开说；外层 span 只是防冒泡的壳，不参与视觉
+      .hermes-command-item-logout {
+        display: inline-flex;
+        flex: none;
+
+        button {
+          color: #dc2626;
         }
       }
 
@@ -5210,7 +5490,7 @@ export default defineComponent({
   color: #1d4ed8;
 }
 
-// MCP 行：名字与徽章占左侧，「重新认证」贴右边缘（点整行是勾选，重登得有单独入口）
+// MCP 行：名字与徽章占左侧，「重新认证 / 登出」贴右边缘（点整行是勾选，换账号与撤凭证都得有单独入口）
 .hermes-picker-line {
   display: flex;
   gap: 8px;
@@ -5223,7 +5503,10 @@ export default defineComponent({
   }
 }
 
-.hermes-picker-reauth {
+// 登出外面那层 span 只是防冒泡的壳，尺寸要跟里面的按钮拉齐，否则行高会跳
+.hermes-picker-reauth,
+.hermes-picker-logout,
+.hermes-picker-logout :deep(.ant-btn) {
   flex: none;
   height: 20px;
   padding: 0 4px;
@@ -5508,6 +5791,64 @@ export default defineComponent({
       span {
         flex: 1;
         min-width: 0;
+        overflow: hidden;
+        color: var(--text-color-3, #8a9099);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .ant-btn {
+        flex: none;
+        padding: 0 2px;
+        font-size: 12px;
+      }
+    }
+  }
+
+  // 待打开链接：蓝色系区别于琥珀色的认证提醒；标题说清「要你亲自去点」
+  .hermes-links {
+    padding: 8px 10px;
+    border-color: #bfdbfe;
+    background: #f5f9ff;
+
+    .hermes-links-title {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: #1d4ed8;
+    }
+
+    // 自动开被拦才出现这一行：不然用户只看到卡片，不知道还要自己点一下
+    .hermes-links-note {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #c2410c;
+    }
+
+    .hermes-link-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin-top: 6px;
+      font-size: 12px;
+
+      .hermes-link-main {
+        display: flex;
+        flex: 1;
+        min-width: 0;
+        flex-direction: column;
+      }
+
+      .hermes-link-name {
+        overflow: hidden;
+        color: #1d4ed8;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .hermes-link-desc {
         overflow: hidden;
         color: var(--text-color-3, #8a9099);
         text-overflow: ellipsis;

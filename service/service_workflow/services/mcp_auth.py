@@ -1236,6 +1236,41 @@ async def _cli_resume(run: RunCommand, row: McpServer, user_id: int) -> Optional
     }
 
 
+async def logout_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
+    """在沙箱里跑该连接声明的 logoutCommand，撤掉厂商 CLI 自己那份登录态。
+
+    两处都要它，而且都要「尽力而为、不拦路」，所以这里把失败收进返回值而不是抛出去：
+
+    - start_cli 每轮认证前：沙箱是进程级常驻的（manager + 租约），上一轮的登录态还在的话，
+      第一次探针就会因 statusMatch 命中而直接报「已认证」—— 用户根本没扫码，收回的可能是
+      一个月前那份、甚至别人的身份，想换账号重连更是换不掉；而从没登录过时 logout 本就
+      非零退出，为它报个错纯属噪音。
+    - 页面上的「登出」（见 McpServerService.revoke_cli）：撤凭证的底线是平台不再替你存这份
+      token，沙箱那一步起不来时也该让人登得掉，不能把登出堵死在一条执行通道上。
+
+    命令自己接一句 echo 收尾：logout 的退出码表征不了成败（厂商 CLI 各有各的脾气），只要
+    这条被通道送到位就算做过了，输出全部丢弃。
+
+    配置用 soft_loads 而不是 _loads：脏 auth_config 只该让「沙箱那一步没做成」，不该让
+    已经清完的平台侧登出反过来报 500（能写进库的配置都在保存时校过，这里是兜底）。
+
+    :return: {logoutDeclared: 是否声明了登出命令, logoutOk: 是否执行到位,
+              logoutError: 没执行到位的原因（给人原话，别只说「失败」）}
+    """
+    cfg = soft_loads(row.auth_config)
+    logout = str(cfg.get("logoutCommand") or "").strip()
+    if not logout:
+        return {"logoutDeclared": False, "logoutOk": False, "logoutError": ""}
+    head = _cli_shell_head(_cli_path_extra(cfg), _cli_env(cfg))
+    try:
+        await _cli_run(run, f"{head}; ( {logout} ) >/dev/null 2>&1; echo LOGOUT_DONE",
+                       "撤掉登录态")
+    except McpAuthError as e:
+        log.warning("mcp cli logout failed id={} user={}: {}", row.id, user_id, e)
+        return {"logoutDeclared": True, "logoutOk": False, "logoutError": str(e)[:200]}
+    return {"logoutDeclared": True, "logoutOk": True, "logoutError": ""}
+
+
 async def start_cli(row: McpServer, user_id: int, run: RunCommand,
                     force: bool = False) -> dict:
     """在沙箱里后台拉起一次 CLI 登录（登录命令是阻塞的，要等用户把码扫完）。
@@ -1267,19 +1302,9 @@ async def start_cli(row: McpServer, user_id: int, run: RunCommand,
             reused = None
         if reused is not None:
             return reused
-    # 每次认证都先撤掉上一次那份，再拉新的登录：沙箱是常驻的（进程级 manager + 租约），
-    # 上一轮的 CLI 登录态还在的话，第一次探针就会因 statusMatch 命中而直接报「已认证」——
-    # 用户根本没扫码，收回的还可能是一个月前那份、甚至别人的身份；想换账号重连更是换不掉。
-    # 撤销失败不拦路：从没登录过时 logout 本就非零退出，这里只当尽力清理。
-    logout = str(cfg.get("logoutCommand") or "").strip()
-    if logout:
-        head = _cli_shell_head(_cli_path_extra(cfg), _cli_env(cfg))
-        try:
-            await _cli_run(run, f"{head}; ( {logout} ) >/dev/null 2>&1; echo LOGOUT_DONE",
-                           "撤掉上次登录")
-        except McpAuthError as e:
-            log.warning("mcp cli logout before login failed id={} user={}: {}",
-                        row.id, user_id, e)
+    # 每次认证都先撤掉上一次那份再拉新的登录（为什么必须撤、撤不动时为什么不拦路，
+    # 都写在 logout_cli 里）；这里只当尽力清理，结果不参与判断。
+    await logout_cli(row, user_id, run)
     # 平台侧那份登记也一并清掉：新登录完成之前不该还显示「已认证」
     await revoke_credential(row.id, user_id)
     try:

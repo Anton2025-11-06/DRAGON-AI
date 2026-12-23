@@ -61,9 +61,9 @@ NAME_MAX = 128              # 参与者/工具名列宽（技术名与智能体�
 # 两处不一致会让「同一句话实时帧里是长的、落库后是短的」，回放标题跟当时看到的对不上
 TOOL_LABEL_MAX = 256
 
-# 不进 TOOL span 的工具：present_output 是收尾登记（产物走 artifacts 帧/列），
-# 当成工具行会重复占位；但它照样要占一个 seq，否则轮内序号出现空洞
-EXCLUDED_SPAN_TOOLS = frozenset({"present_output"})
+# 不进 TOOL span 的工具：present_output / present_link 都是收尾登记（产物走 artifacts、
+# links 帧），当成工具行会重复占位；但它们照样要占一个 seq，否则轮内序号出现空洞
+EXCLUDED_SPAN_TOOLS = frozenset({"present_output", "present_link"})
 KB_SEARCH_TOOL = "kb_search"
 
 # 检索来源精简字段（**丢掉 content**：一条命中正文几 KB，一轮几十条就把 JSON 列撑爆，

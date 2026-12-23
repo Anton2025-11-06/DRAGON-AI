@@ -30,9 +30,10 @@ from service.service_harness.services import harness_settings
 #   但沙箱文件浏览需 attach 沙箱，故与 worker 各建一份进程级 manager 单例
 #   （enable_workspace_manager），本进程因此会 import agentscope 的 workspace 相关
 # - on_ready 装 opensandbox/agentscope 两段配置（worker 读同一段，两侧口径一致）
-# - /mcp-auth/{id}/connect|poll：MCP 第 5 类「CLI 托管认证」的入口。这类连接器的登录
+# - /mcp-auth/{id}/connect|poll|logout：MCP 第 5 类「CLI 托管认证」的入口。这类连接器的登录
 #   命令必须在沙箱里跑，而沙箱只有本进程管得到，故业务在 service_workflow.mcp_auth、
-#   执行通道由这里注入（依赖方向仍是 harness → workflow）
+#   执行通道由这里注入（依赖方向仍是 harness → workflow）；logout 除了清平台侧登记还要在
+#   沙箱里跑厂商 CLI 的登出命令，所以也只能挂在本进程（workflow 侧那个 DELETE 口做不到）
 app = create_app(
     service_name=SERVICE_HARNESS,
     default_port=SERVICE_HARNESS_PORT,

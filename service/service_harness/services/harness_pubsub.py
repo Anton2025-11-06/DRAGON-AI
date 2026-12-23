@@ -59,6 +59,12 @@ EVT_TURN_USAGE = "turn.usage"
 # 本轮最终输出物清单帧（present_output 工具声明的交付文件，非终态帧）：
 # payload {"artifacts": [{name,path,description}]}，实时流发累积快照、前端整表替换
 EVT_TURN_ARTIFACTS = "turn.artifacts"
+# 本轮要用户去外部页面打开的链接清单帧（present_link 工具声明，非终态帧）：
+# payload {"links": [{name,url,description}]}，实时流发累积快照、前端整表替换。
+# 与 artifacts 的区别是它**只活不落地**（同 turn.nudge）：这类链接多是时效性的
+# 待办（设备码/授权页刷新就失效），而且链接本身已经在正文里，所以不写消息行、
+# _replay_finished_turn 也不补发——刷新回来不该在历史里再造一张会自动开窗口的卡片
+EVT_TURN_LINKS = "turn.links"
 # 自主性闸门（AutonomyGuard）压掉收尾、推它继续干活那一脚的提醒帧（非终态帧）：
 # payload {"text", "nudge", "maxNudges", "unfinished"}——text 是塞给模型的完整
 # 提醒文本（含 <system-reminder> 外壳，前端自己剔），计数供一行标题直接用。

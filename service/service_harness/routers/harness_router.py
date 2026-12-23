@@ -405,3 +405,28 @@ async def harness_mcp_cli_poll(request: Request, mcp_id: int, session_id: str = 
         return ApiResponse.error(400, str(e))
 
 
+@mcp_cli_router.post("/{mcp_id}/logout", summary="登出 CLI 托管认证（沙箱内跑 logoutCommand）")
+async def harness_mcp_cli_logout(request: Request, mcp_id: int, session_id: str = ""):
+    """把这条连接的登出做完：清平台侧登记 + 在沙箱里跑它的 logoutCommand。
+
+    只走 workflow 侧的 DELETE /api/workflow/mcp-auth/{id} 时，沙箱里厂商 CLI 那份登录态是不
+    动的（要等下一次发起认证时才被 start_cli 顺手撤掉），页面上看着「已登出」，CLI 其实
+    还认得这个人—— 别人拿到同一份沙箱就能接着用他的身份。
+
+    清库在前、开沙箱通道在后（理由见 McpServerService.revoke_cli）：通道起不来时不报 400，
+    而是把原因放进 data.logoutOk/logoutError，由前端如实说明还剩哪一半没清。
+    """
+    from service.service_workflow.services.mcp_service import McpServerService
+
+    login_user = await get_login_user(request)
+    try:
+        data = await McpServerService.revoke_cli(
+            login_user, mcp_id,
+            # 注的是「怎么开一条通道」而不是通道本身：服务层要先清完库才决定要不要碰沙箱
+            lambda: sandbox_file_service.command_channel(login_user, session_id or None),
+        )
+        return ApiResponse.success(data=data)
+    except ValueError as e:  # 沙箱那边的异常已在 revoke_cli 里收进 data，不会漏到这儿
+        return ApiResponse.error(400, str(e))
+
+

@@ -675,6 +675,44 @@ class McpServerService:
         return result
 
     @staticmethod
+    async def revoke_cli(login_user: dict, id_: int, open_channel) -> dict:
+        """CLI 托管连接的真·登出：清平台侧登记 + 撤沙箱里厂商 CLI 那份登录态。
+
+        与 revoke_auth 的分工：后者只管平台侧（删凭证行、作废在途会话），沙箱里那一份它
+        管不着—— 跑 logoutCommand 需要一条能在沙箱里执行命令的通道，而沙箱只有
+        service_harness 那个进程持有。所以这个口只给 harness 用，执行能力以「开一条通道」
+        的工厂注进来（本模块不 import harness，依赖方向只能是 harness → workflow）。
+
+        顺序是先清库再碰沙箱：清库不需要通道，而通道可能起不来（工作区没开/冷启动失败）。
+        反过来写会让沙箱故障把登出彻底堵死—— 人已经不想用这条连接了，却连凭证都撤不掉。
+        沙箱那一步的结果原样回给前端（logoutDeclared/logoutOk/logoutError），由它说清是
+        「撤干净了」还是「平台这边清了、沙箱那边还剩一份」，而不是报一个假的完全成功。
+
+        先清库不会留下更难查的状态：CLI 强制是 USER 档（见 validate_auth_config），
+        revoke_auth 对它不会碰 ACTION_EDIT 那道权限卡，而真抛错的只剩「连接不存在」一类，
+        那时沙箱根本还没被碰过。
+        """
+        row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
+        if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_CLI:
+            raise ValueError("该连接的认证方式不是 CLI 托管，请走 /api/workflow/mcp-auth 的断开认证")
+        user_id = int(login_user.get("user_id") or 0)
+        await McpServerService.revoke_auth(login_user, id_)
+        # revoke_auth 只动凭证行与 auth_secret，auth_config 里的 logoutCommand 还在，
+        # 而这条 row 的字段早已载入（会话已关），拿它拼命令不用再重查一遍
+        try:
+            async with open_channel() as run:
+                logout = await mcp_auth.logout_cli(row, user_id, run)
+        except Exception as e:  # noqa: BLE001  沙箱后端/传输异常的类型不归本模块定义
+            # 通道都没开起来，说不清厂商 CLI 里还剩什么：只能按配置有没有声明如实回，
+            # 至少「平台这边已清干净」这一半是确定的
+            declared = bool(str(mcp_auth.soft_loads(row.auth_config)
+                                .get("logoutCommand") or "").strip())
+            log.warning("mcp cli logout channel failed id={} user={}: {}", id_, user_id, e)
+            logout = {"logoutDeclared": declared, "logoutOk": False,
+                      "logoutError": str(e)[:200]}
+        return {"mode": "CLI", "authorized": False, **logout}
+
+    @staticmethod
     async def poll_auth(login_user: dict, id_: int) -> dict:
         """轮一次认证结果（设备码靠它推状态；OAuth 弹窗回不来时作为兜底）。"""
         row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)

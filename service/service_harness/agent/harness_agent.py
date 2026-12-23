@@ -43,7 +43,9 @@ from service.service_harness.agent.harness_middlewares import (
 from service.service_harness.agent.harness_prompts import (
     RUNTIME_STATE_TEMPLATE, render_base_prompt,
 )
-from service.service_harness.agent.tools.present_output import PresentOutput
+from service.service_harness.agent.tools.present_output import (
+    PresentLink, PresentOutput,
+)
 from service.service_harness.agent.tools.purpose import (
     purpose_middlewares, with_purpose_schema,
 )
@@ -189,6 +191,10 @@ async def build_toolkit(workspace: Any, mounted_tools: list | None = None) -> To
             # 收尾登记最终交付文件（纯声明、无副作用、自带 purpose 形参，
             # 不经内置工具那套剥离中间件）；worker 侧识别这次调用发 turn.artifacts 帧
             PresentOutput(),
+            # 把要用户去外部页面点的链接交给页面（同样纯声明）；worker 侧识别
+            # 这次调用发 turn.links 帧，前端据此渲染卡片并尽力自动开新窗口——
+            # 模型只在正文里贴裸链接时，设备码/授权页这类待办对用户不成立
+            PresentLink(),
             *(with_purpose_schema(tool) for tool in builtins),
             # 本轮挂载的平台能力（kb_search / MCP / 平台工具；无挂载时为空）
             *(mounted_tools or []),

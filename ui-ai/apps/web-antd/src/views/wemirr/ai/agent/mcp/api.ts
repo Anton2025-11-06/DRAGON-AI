@@ -206,6 +206,22 @@ export interface McpCliAuthPollResult {
   waitSeconds?: number;
 }
 
+/**
+ * CLI 托管认证的登出回执（POST /api/harness/mcp-auth/{id}/logout）。
+ * 平台侧的凭证登记总是会被清掉（清库在前），这三项只回答「沙箱里那一份撤干净了没」：
+ * 没声明登出命令与通道起不来是两件事，得分开说，否则用户以为厂商那边也退出了。
+ */
+export interface McpCliLogoutResult {
+  authorized: false;
+  /** 该连接的 auth_config 里有没有 logoutCommand */
+  logoutDeclared?: boolean;
+  /** 沙箱里的 logoutCommand 是否执行到位 */
+  logoutOk?: boolean;
+  /** 没执行到位的原因（给人原话） */
+  logoutError?: string;
+  mode: 'CLI';
+}
+
 /** 保存前探授权服务器的结果（POST /mcp-auth/discover） */
 export interface McpAuthDiscoverResult {
   authorizationEndpoint?: string;
@@ -430,7 +446,7 @@ export const AuthDiscover = (data: {
 
 /**
  * 发起 CLI 托管登录（写登录脚本 + nohup 后台拉起）。
- * session_id 可选：传了就在该会话的沙箱里跑，不传则用本用户默认工作区。
+ * session_id 只是 manager 的定位入参：沙箱按 PER_USER 归属，同一用户跨会话都是那一只。
  * 冷启动可能触发分钟级沙箱 bootstrap，这里给 120s；弹窗里靠 stage 文案说明在等什么。
  * force：沙箱里已有一次登录在等扫码时，默认是接上它而不是重扫一个码，
  * 要换账号重登才传 true。
@@ -447,4 +463,17 @@ export const CliAuthPoll = (id: number, sessionId = '') =>
   defHttp.post<McpCliAuthPollResult>(`/api/harness/mcp-auth/${id}/poll`, null, {
     params: { session_id: sessionId },
     timeout: 45_000,
+  });
+
+/**
+ * CLI 托管连接的真·登出：除了清平台侧凭证（与 AuthRevoke 同源），还在沙箱里跑该连接的
+ * logoutCommand 把厂商 CLI 自己那份登录态一起撤掉。不走它的话，沙箱里那个 CLI 到下一次
+ * 发起认证前都还认得这个人。
+ * session_id 同 CliAuthConnect（沙箱按 PER_USER 归属，与会话无关）。
+ * 超时给 120s：沙箱冷启动可能分钟级，而登出要先清完库才碰沙箱，慢不会把已清的部分吐回来。
+ */
+export const CliAuthLogout = (id: number, sessionId = '') =>
+  defHttp.post<McpCliLogoutResult>(`/api/harness/mcp-auth/${id}/logout`, null, {
+    params: { session_id: sessionId },
+    timeout: 120_000,
   });

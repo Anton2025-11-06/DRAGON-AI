@@ -26,7 +26,7 @@ from service.service_harness.models.harness_entity import (
 )
 from service.service_harness.services.harness_pubsub import (
     EVT_MODEL_COMPLETED, EVT_TEXT_DELTA, EVT_THINKING_DELTA, EVT_TOOL_COMPLETED,
-    EVT_TOOL_RESULT_COMPLETED, EVT_TOOL_STARTED, EVT_TURN_ARTIFACTS, EVT_TURN_USAGE,
+    EVT_TOOL_RESULT_COMPLETED, EVT_TOOL_STARTED, EVT_TURN_USAGE,
 )
 from service.service_harness.services.harness_trace import (
     TraceCollector, model_frame, observed_status, persist_turn_trace,
@@ -48,8 +48,9 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
     from agentscope.state import AgentState
 
     from arq_tasks.tasks.harness import (
-        _compose_user_message, _parse_present_output_args, _publish,
+        _compose_user_message, _handle_present_call, _publish,
         _publish_mcp_auth_frame, _publish_nudge_frame, _run_with_stop_watch,
+        PRESENT_TOOLS,
     )
     from service.service_harness.agent import orch_pipelines
     from service.service_harness.agent.tools.mount_loader import load_mounted
@@ -89,6 +90,8 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
     tool_calls_trace: list[dict] = []
     calls: dict[str, tuple[str, list[str]]] = {}
     artifacts: list[dict] = []
+    # present_link 登记的待打开链接：只发帧不落库（与 _stream_reply 同一口径）
+    links: list[dict] = []
     interrupted = False
     # 执行链路采集：编排一轮里多个成员共用一个 collector，归属靠 ReplyStartEvent.name
     # 分拆（leader_x / member_x_i / executor_x…），兜底名只在真没收到过该事件时用
@@ -127,7 +130,7 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                         calls[evt.tool_call_id] = (evt.tool_call_name, [])
                         collector.on_tool_call_start(evt.reply_id, evt.tool_call_id,
                                                      evt.tool_call_name)
-                        if evt.tool_call_name != "present_output":
+                        if evt.tool_call_name not in PRESENT_TOOLS:
                             await _publish(turn_id, EVT_TOOL_STARTED,
                                            {"tool": evt.tool_call_name,
                                             "toolCallId": evt.tool_call_id})
@@ -140,15 +143,10 @@ async def run_pipeline_turn(turn_id: str, login_user: dict, snapshot: dict,
                         purpose = extract_purpose(name, arguments)
                         collector.on_tool_call_end(evt.reply_id, evt.tool_call_id,
                                                    arguments, purpose=purpose)
-                        if name == "present_output":
-                            known = {a["path"] for a in artifacts}
-                            for item in _parse_present_output_args(arguments):
-                                if item["path"] not in known:
-                                    artifacts.append(item)
-                                    known.add(item["path"])
-                            if artifacts:
-                                await _publish(turn_id, EVT_TURN_ARTIFACTS,
-                                               {"artifacts": artifacts})
+                        if await _handle_present_call(turn_id, name, arguments,
+                                                      artifacts, links):
+                            # 登记类工具：不进 tool_calls_trace、不发 tool.completed（分流
+                            # 口径与发帧都在 helper 里，与 _stream_reply 共用一份）
                             continue
                         trace = {"tool": name, "toolCallId": evt.tool_call_id,
                                  "arguments": arguments}

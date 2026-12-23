@@ -188,6 +188,21 @@ export interface HarnessArtifact {
   description?: string;
 }
 
+/**
+ * 待打开链接引用（present_link 工具登记，只走 turn.links 帧）
+ *
+ * 后端只放行 http/https，所以前端拿到的一定是能直接开的。与 artifacts 不同，
+ * 它**不落库**：设备码/授权页这类链接刷新就失效，所以只在实时流里给卡片。
+ */
+export interface HarnessLink {
+  /** 卡片标题（模型没写则用主机名） */
+  name: string;
+  /** 完整链接 */
+  url: string;
+  /** 打开之后要用户做什么（如「把页面上的码填进去」） */
+  description?: string;
+}
+
 /** 深度探索消息（一轮两行：USER + ASSISTANT，按 turnId 关联） */
 export interface HarnessMessage {
   id: number;
@@ -265,6 +280,7 @@ export interface HarnessFrame {
     | 'turn.completed'
     | 'turn.failed'
     | 'turn.interrupted'
+    | 'turn.links'
     | 'turn.mcp_auth'
     | 'turn.nudge'
     | 'turn.started'
@@ -290,6 +306,8 @@ export interface HarnessFrame {
   pendingQuestions?: PendingQuestion[];
   /** turn.artifacts 的最终输出物清单（worker 发累积快照，前端整表替换） */
   artifacts?: HarnessArtifact[];
+  /** turn.links 的待打开链接清单（同上累积快照；只活不落地，刷新后不回放） */
+  links?: HarnessLink[];
   /** turn.nudge 塞给模型的完整提醒文本（已剔掉 <system-reminder> 外壳之前） */
   text?: string;
   /** turn.nudge 的计数：本轮第几次提醒 / 预算上限 / 清单里还剩几项未完成 */

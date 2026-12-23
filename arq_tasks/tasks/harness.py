@@ -48,7 +48,8 @@ from service.service_harness.services.harness_pubsub import (
     EVT_MODEL_COMPLETED, EVT_TEXT_DELTA, EVT_THINKING_DELTA,
     EVT_TOOL_COMPLETED, EVT_TOOL_RESULT_COMPLETED, EVT_TOOL_STARTED,
     EVT_TURN_ARTIFACTS, EVT_TURN_COMPLETED, EVT_TURN_FAILED, EVT_TURN_INTERRUPTED,
-    EVT_TURN_MCP_AUTH, EVT_TURN_NUDGE, EVT_TURN_USAGE, publish_turn_event,
+    EVT_TURN_LINKS, EVT_TURN_MCP_AUTH, EVT_TURN_NUDGE, EVT_TURN_USAGE,
+    publish_turn_event,
 )
 from service.service_harness.services.harness_trace import (
     TraceCollector, model_frame, observed_status, persist_turn_trace,
@@ -349,6 +350,61 @@ def _parse_present_output_args(arguments: str) -> list[dict]:
         return []
     files = data.get("files") if isinstance(data, dict) else None
     return normalize_artifacts(files)
+
+
+def _parse_present_link_args(arguments: str) -> list[dict]:
+    """present_link 的工具入参 JSON → 干净的待打开链接列表。
+
+    与上面同一纪律：协议白名单只住在 normalize_links 里一份，工具回执与发帧不会
+    两套口径。入参非法/非 JSON 时返回空列表（不炸本轮）。
+    """
+    import json
+
+    from service.service_harness.agent.tools.present_output import normalize_links
+    try:
+        data = json.loads(arguments) if arguments else {}
+    except (ValueError, TypeError):
+        return []
+    links = data.get("links") if isinstance(data, dict) else None
+    return normalize_links(links)
+
+
+# 收尾登记类工具：它们不作为用户可见的工具行进对话（产物各走自己的帧），
+# 也不写 tool_calls_trace；单智能体与编排流水线共用这一份名单，别再写两处字串
+PRESENT_TOOLS = frozenset({"present_output", "present_link"})
+
+
+async def _handle_present_call(turn_id: str, name: str, arguments: str,
+                               artifacts: list, links: list) -> bool:
+    """present_* 登记工具的统一处理：并入累积清单 + 发累积快照帧。
+
+    返回 True 表示这次调用是登记类工具，调用方据此跳过 tool.completed 帧与
+    tool_calls_trace。两个 worker（单智能体 / 编排流水线）共用一份，不然帧形状、
+    去重口径很容易一边改了另一边没改。artifacts / links 原地改（两个累积列表由
+    调用方持有）。
+
+    两份清单的发帧口径不一样是有意的：artifacts 随 ASSISTANT 行落库、刷新后靠回放
+    补回，links 只活不落地（见 EVT_TURN_LINKS 注释）。
+    """
+    if name == "present_output":
+        known = {a["path"] for a in artifacts}
+        for item in _parse_present_output_args(arguments):
+            if item["path"] not in known:
+                artifacts.append(item)
+                known.add(item["path"])
+        if artifacts:
+            await _publish(turn_id, EVT_TURN_ARTIFACTS, {"artifacts": artifacts})
+        return True
+    if name == "present_link":
+        known = {a["url"] for a in links}
+        for item in _parse_present_link_args(arguments):
+            if item["url"] not in known:
+                links.append(item)
+                known.add(item["url"])
+        if links:
+            await _publish(turn_id, EVT_TURN_LINKS, {"links": links})
+        return True
+    return False
 
 
 # ==================== HITL 挂起恢复（demo drain_hitl 的跨轮版） ====================
@@ -656,6 +712,9 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
     calls: dict[str, tuple[str, list[str]]] = {}
     # present_output 登记的最终输出物累积 [{name,path,description}]（按 path 去重）
     artifacts: list[dict] = []
+    # present_link 登记的待打开链接累积 [{name,url,description}]（按 url 去重）：
+    # 只发帧不落库，所以不进下面那个 finish_turn 的结果 dict
+    links: list[dict] = []
     interrupted = False
     # 执行链路采集（span 明细 + 轮级汇总）：与事件消费同一处喂，不管本轮是完成、
     # 报错还是被点停止，finally 里都能把已经走过的那半截链路落库
@@ -717,10 +776,10 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                         # 落库时才把它排除（见 harness_trace.EXCLUDED_SPAN_TOOLS）
                         collector.on_tool_call_start(evt.reply_id, evt.tool_call_id,
                                                      evt.tool_call_name)
-                        # present_output 是收尾登记工具，不作为用户可见的工具行进对话
-                        #（它的产物走下面的 turn.artifacts 帧渲染成文件卡片），故不发
+                        # present_* 是收尾登记工具，不作为用户可见的工具行进对话
+                        #（它们的产物走下面的 turn.artifacts / turn.links 帧），故不发
                         # tool.started；仍需登记进 calls 以便 End 取到工具名与累积入参
-                        if evt.tool_call_name != "present_output":
+                        if evt.tool_call_name not in PRESENT_TOOLS:
                             await _publish(turn_id, EVT_TOOL_STARTED,
                                            {"tool": evt.tool_call_name,
                                             "toolCallId": evt.tool_call_id})
@@ -735,17 +794,10 @@ async def _stream_reply(turn_id: str, login_user: dict, snapshot: dict,
                         purpose = extract_purpose(name, arguments)
                         collector.on_tool_call_end(evt.reply_id, evt.tool_call_id,
                                                    arguments, purpose=purpose)
-                        if name == "present_output":
-                            # 收尾登记：不进 tool_calls_trace、不发 tool.completed，改按
-                            # path 去重合并进 artifacts，发累积快照帧（前端整表替换）
-                            known = {a["path"] for a in artifacts}
-                            for item in _parse_present_output_args(arguments):
-                                if item["path"] not in known:
-                                    artifacts.append(item)
-                                    known.add(item["path"])
-                            if artifacts:
-                                await _publish(turn_id, EVT_TURN_ARTIFACTS,
-                                               {"artifacts": artifacts})
+                        if await _handle_present_call(turn_id, name, arguments,
+                                                      artifacts, links):
+                            # 登记类工具：不进 tool_calls_trace、不发 tool.completed，
+                            # 改按 path/url 去重并入各自清单，发累积快照帧（前端整表替换）
                             continue
                         trace = {"tool": name, "toolCallId": evt.tool_call_id,
                                  "arguments": arguments}
