@@ -1,225 +1,198 @@
-# 🐉 DRAGON-AI — A self-hostable multi-tenant AI middle platform
+<div align="center">
 
-> **Model gateway, Knowledge RAG, Knowledge Graph, Workflow orchestration, a Deep-Exploration agent (Harness) and enterprise RBAC in one workspace** — your data, models and permissions stay under your control.
+# 🐉 DRAGON-AI
 
-> Online demo: `8.146.233.56:12345` (viewer / viewer) · [中文](README.md) / English
+**An open-source, enterprise-grade AI middle platform — the "cloud AI workbench" experience, running inside your own data centre.**
 
-> Code: [GitHub](https://github.com/Anton2025-11-06/DRAGON-AI) · [Gitee (faster in China)](https://gitee.com/Anton2022/dragon-ai)
+Model gateway · Knowledge RAG · Knowledge graph · Workflow orchestration · An agent that really runs code · Enterprise permission governance
 
-> This README is kept in sync with the code: **everything marked "Done" actually runs; treat "Planned" as unavailable**.
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Demo](https://img.shields.io/badge/Live_demo-viewer%20%2F%20viewer-FF6A00)](http://8.146.233.56:12345)
+[![Stars](https://img.shields.io/github/stars/Anton2025-11-06/DRAGON-AI?style=social)](https://github.com/Anton2025-11-06/DRAGON-AI)
+[![Gitee](https://img.shields.io/badge/Gitee-faster_in_China-C71D23)](https://gitee.com/Anton2022/dragon-ai)
+
+<br/>
+
+### 👉 **[ Click here and just play — nothing to install ](http://8.146.233.56:12345)**
+
+User `viewer` · Password `viewer` · a read-only demo account, poke around freely
+
+[中文](README.md) / [English](README.en.md)
+
+</div>
+
+> In one line: **Dify's orchestration + RAGFlow's knowledge base + a WorkBuddy-style sandboxed agent + the enterprise permission layer none of them have** — one workspace, one account system, one ACL engine.
 
 ---
 
-📺 **Platform introduction video**: [▶ Overseas (GitHub)](https://github.com/Anton2025-11-06/DRAGON-AI/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) · [▶ Mainland China (Gitee)](https://gitee.com/Anton2022/dragon-ai/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) (GitHub strips inline `<video>` rendering; the link opens the raw mp4 in a new tab; local previewers play the embedded video below directly.)
+## ⚡ 30 seconds of numbers
 
-<video src="./docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4" controls width="100%" type="video/mp4"></video>
+**6** business services ｜ **4** non-preempting execution pipelines ｜ **21** workflow node types ｜ **12** model capabilities × **3** providers ｜ **4** agent collaboration modes ｜ **5** MCP auth flavours ｜ **7** resource types sharing one ACL engine ｜ **5** RAGAS retrieval metrics ｜ **28** tables created by a single SQL file
+
+---
+
+## 🔥 What it does for you
+
+- 🤖 **Give it a sentence, get a deliverable back** — the deep-exploration agent installs dependencies, writes code, runs commands and looks things up inside **a cloud sandbox that belongs to you alone**; reports and data files land in the workspace on the right, click to preview or download.
+- 📚 **Turn company documents into answers with citations** — document / image-text / audio-video knowledge bases, hybrid retrieval over BM25 + dense vectors + rerank + graph, and **the retrieval itself can be scored** (five built-in RAGAS metrics).
+- 🔁 **Freeze a cross-department process into an API** — a visual canvas with 21 node types, including a **human-approval node** and nested sub-workflows; the execution contract has exactly three concepts: `executionId` / `pendingApprovals` / `submit`.
+- 🧩 **One endpoint governs every model in the company** — OpenAI-compatible entry plus a model square: onboard → apply → approve → issue key → quota/QPS → connectivity test → toggle online, fully audited.
+- 🔌 **Can't connect the Chinese platforms? This one can** — MCP connectors support five auth modes: NONE / STATIC / OAUTH / DEVICE / **CLI**. Non-standard IdPs (DingTalk, Feishu: JSON bodies, camelCase fields, optional PKCE) are configurable, and vendors that require their own CLI to log in get it run inside the sandbox — with a genuine one-click logout.
+- 📤 **Your knowledge base feeds external agents directly** — publish retrieval as a REST or MCP service (Streamable HTTP / SSE); external agents subscribe with a token. Tool parameters are **pruned per subscription profile**, and the effective mode plus every ignored input is echoed back.
+
+---
+
+## 🎯 Against the peers worth comparing: everything they have, plus what they don't
+
+Only the products that actually belong in the same conversation: **table A** is the "one sentence → a real deliverable" class of cloud workbenches and enterprise agent platforms, **table B** is the low-code orchestration / knowledge-base class. We chase A on experience and compete with B on engineering and governance.
+
+> Legend: ✅ have it ｜ ⚠️ partial or paid-tier only ｜ ❌ nothing published ｜ 🚧 **on our roadmap, not built yet**
+
+### A. Cloud workbenches / enterprise agent platforms
+
+| Capability | **DRAGON-AI** | WorkBuddy | BISHENG | MaxKB | Aliyun AgentStudio |
+|---|:--:|:--:|:--:|:--:|:--:|
+| Form factor | self-hosted open-source platform | cloud + desktop client, closed | open source, private deploy | open-source community + paid edition | managed on Aliyun (dedicated edition on-prem) |
+| One sentence → a real deliverable | ✅ one cloud sandbox per user, really runs code | ✅ 100+ built-in experts in parallel | ✅ Task Mode ships PPT / Excel / Word | ⚠️ mostly workflow assembly | ✅ managed runtime, resumable |
+| **Artifacts persist across sessions + inline preview** | ✅ persistent volume, survives rebuilds | ⚠️ mostly local files | ❌ | ❌ | ⚠️ platform-side session store |
+| Enterprise KB (multimodal + citations) | ✅ docs / image-text / audio-video | ⚠️ local files mostly | ✅ knowledge spaces + file-level ACL | ✅ | ✅ Bailian knowledge base |
+| Graph-enhanced retrieval | ✅ own pipeline + checkpoint resume | ❌ | ❌ | ❌ | ⚠️ |
+| **Measurable retrieval quality (5 RAGAS metrics)** | ✅ built in | ❌ | ⚠️ home-grown eval | ⚠️ app evaluation | ⚠️ platform evaluation |
+| 🚧 **Agent-level evaluation & auto-tuning** (eval sets · version diff · regression runs · data flywheel) | 🚧 roadmap | ⚠️ enterprise governance | ✅ AgentOps | ⚠️ app evaluation | ✅ eval + observability + auto-optimisation |
+| Visual workflow orchestration | ✅ 21 nodes + human approval + sub-flows | ⚠️ | ✅ loops / parallel / batch | ✅ 25+ nodes incl. code | ✅ |
+| **Model choice & distribution** | ✅ your own keys: apply → approve → key → quota → on/off | ❌ platform picks | ⚠️ registry + quota | ⚠️ provider setup | ⚠️ in-platform catalogue |
+| Enterprise governance | ✅ 7 resource types on one ACL engine + dept tree + 5 data scopes + audit + rate limits | ⚠️ enterprise tier | ✅ RBAC + ReBAC + SSO + approval + audit | ✅ workspaces + roles + user-group grants | ✅ cloud RAM |
+| Expose knowledge / capability to external agents | ✅ REST + MCP both ways, inputs pruned per subscription | ⚠️ MCP / Skills | ✅ publish apps as APIs | ⚠️ external API | ✅ ecosystem gateway + MCP marketplace |
+| **Non-standard Chinese IdPs & vendor CLI login** | ✅ 5 MCP auth modes, incl. vendor CLI inside the sandbox + real logout | ⚠️ own ecosystem | ⚠️ | ⚠️ | ⚠️ own ecosystem |
+| **Per-step execution trace** (tokens / latency / sources) | ✅ hundreds of spans per turn | ⚠️ | ⚠️ | ⚠️ run logs | ✅ observability suite |
+| Source you can read and extend | ✅ Apache-2.0, no extra clauses | ❌ closed | ✅ Apache-2.0 | ⚠️ GPLv3, copyleft on forks | ❌ SaaS |
+| Cost shape | one server + your own model keys | token subscription | your own hardware + effort | self-hosted / paid edition | usage-based billing |
+
+### B. Low-code orchestration & knowledge-base frameworks
+
+| Capability | **DRAGON-AI** | Dify | RAGFlow | HiAgent |
+|---|:--:|:--:|:--:|:--:|
+| Licence & private deployment | ✅ Apache-2.0, no extra limits | ⚠️ additional terms (multi-tenant SaaS / keep branding) | ✅ Apache-2.0 | commercial licence, full-stack private deploy |
+| Visual workflow orchestration | ✅ 21 nodes | ✅ | ✅ | ✅ low- + high-code hybrid |
+| Knowledge base + hybrid retrieval + rerank | ✅ four-way fusion | ✅ | ✅ deep document parsing | ✅ |
+| Graph-enhanced retrieval | ✅ own pipeline + checkpoint resume | ❌ | ✅ GraphRAG | ⚠️ |
+| **Measurable retrieval quality (5 RAGAS metrics)** | ✅ built in | ❌ | ❌ | ⚠️ home-grown eval |
+| 🚧 **Agent-level evaluation & auto-tuning** | 🚧 roadmap | ⚠️ logs + annotated datasets | ❌ | ✅ full Agent DevOps loop |
+| **A sandbox where the agent really runs code** | ✅ persistent, one per user | ⚠️ code-node sandbox | ⚠️ | ✅ isolated sandboxes (per session) |
+| **Persistent sandbox artifacts + inline multi-format preview** | ✅ persistent volume, survives rebuilds | ❌ | ❌ | ❌ |
+| Multi-agent collaboration | ✅ single / team / goal / SOP | ⚠️ agent node | ⚠️ | ✅ agent cluster scheduling |
+| Human-in-the-loop (ask, then resume) | ✅ AskUser + breakpoint resume | ⚠️ | ⚠️ | ⚠️ |
+| **Per-step execution trace** | ✅ hundreds of spans per turn | ⚠️ logs / observability plugin | ⚠️ | ✅ Agent DevOps observability |
+| **Model distribution governance** (apply-approve-key-quota-toggle) | ✅ | ❌ | ❌ | ⚠️ unified model access + quota |
+| **Resource-level ACL** (7 types × user/role/dept/group/everyone) | ✅ one engine | ⚠️ workspace roles | ⚠️ | ✅ enterprise RBAC + multi-tenancy + SSO |
+| MCP: consumes *and* exposes | ✅ both ways, 5 auth modes | ✅ consume only | ⚠️ | ✅ MCP gateway + two-way plugins |
+| One OpenAI-compatible entry (12 capability types) | ✅ | ⚠️ app API | ❌ | ⚠️ |
+
+> **Wrap-up**: in table A we ship "the WorkBuddy experience, inside your own data centre"; in table B the point is "equally open and self-hostable, but with retrieval evaluation, model distribution and permission governance actually finished".
+>
+> Both tables reflect the commonly documented capabilities of each product's public edition; versions move fast and mistakes are inevitable — open an issue and we'll fix it.
+
+### 🏆 The four things peers rarely have
+
+1. **The sandbox is persistent — the workspace is yours.** Not "throwaway container, results gone". A per-user persistent volume keeps installed dependencies, skill packs and deliverables across sessions, and they survive the platform destroying and rebuilding the sandbox.
+2. **Retrieval quality is a metric, not a vibe.** Five RAGAS scores (faithfulness / answer relevance / context precision / context recall / answer correctness) plus three latency phases (retrieve / generate / judge), computed asynchronously in the background. (That is the *retrieval* layer; agent-level eval sets and automated regression are still ahead of us — roadmap item #1.)
+3. **Models are *distributed*, not *configured*.** Apply, approve, issue key, quota, connectivity test, online/offline — a full enterprise distribution flow; 12 capability types (OCR, text-to-image, image-to-video, speech both ways, …) behind one OpenAI-compatible entry.
+4. **One permission engine, three consumers of the same decision.** Seven resource types resolve through `ADMIN ∪ owner ∪ data scope ∪ explicit grant`, and the list push-down, the per-row button and the 403 all read that single result — so you never get "the API blocked it but the button is still lit". The closest peers on enterprise permissions are BISHENG (RBAC + ReBAC + file-level grants) and HiAgent (enterprise RBAC / multi-tenancy / SSO); what sets ours apart is that **model distribution** (apply → approve → key → quota → on/off) goes through the same engine and the same audit trail.
+
+---
+
+## 🕹 Deep exploration: why "WorkBuddy-class workbench, self-hosted" is a fair claim
+
+| What you see | What runs underneath |
+|---|---|
+| Thinking, tool calls and answers **interleaved as one timeline** in arrival order, each segment collapsible | SSE frame protocol + one stream per turn; switch away and back without losing live fragments |
+| The agent **stops to ask you for a parameter**, then resumes from the breakpoint | AskUser human-in-the-loop, AgentState in Redis handed across processes |
+| Deliverables auto-render as **file cards**, previewable in the workspace | `present_output` registers them → `turn.artifacts` persists with the message → inline preview for images / PDF / audio-video / Markdown / code / CSV / HTML |
+| When an external page is needed (device codes and the like), a **card gives the link and opens the tab for you** | `present_link` + `turn.links` frames; one-shot links are never persisted |
+| An MCP connector that needs auth? The modal **scans the QR / runs the vendor CLI right there**, then ticks the checkbox for you | five auth modes + a sandbox exec channel + live auth-state probing |
+| Every turn expands into **which model, which ReAct iteration, how many tokens, how long, which sources were hit** | execution-trace spans, model and tool steps accounted individually |
+
+Mounted resources (skills / tools / MCP connections / knowledge-base retrieval) can **change every turn** and are ACL-checked with the same engine as the picker. Questions can also be queued, reordered by drag, and sent while a turn is still running.
+
+---
+
+## 🏢 Enterprise governance: the real dividing line
+
+- **A permission point *is* a menu row**: one dataset drives both front-end button visibility and the backend `@has_permission` check, with five data scopes (all / dept & below / own dept / self only / custom dept set).
+- **Audit and rate limiting**: an end-to-end `x-trace-id` surviving gateway → service → worker, sensitive fields masked automatically, per-module rate limits hot-reloaded, online sessions force-logout-able and all four pipelines observable.
+- **Multi-tenancy that isn't faked with workspaces**: user / role / department tree / user group as grant subjects, per-action, with "everyone" being an explicit grant too.
+- **Sessions die instantly**: JWT + Redis, revoked on logout rather than waiting for the token to expire.
+
+---
+
+## 🧱 The architecture, in one picture
 
 ![DRAGON-AI Architecture](docs/项目总体架构.drawio.png)
 
-## 1. Core capabilities
+📺 **3-minute tour**: [▶ GitHub](https://github.com/Anton2025-11-06/DRAGON-AI/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) · [▶ Gitee (faster in China)](https://gitee.com/Anton2022/dragon-ai/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) — GitHub strips inline `<video>`, so use the link; local previewers play the embedded video below.
 
-| Module | Problem it solves | Representative features |
-|---|---|---|
-| RBAC & operations foundation | Capability, permission and runtime governance for multi-user setups | RBAC, row-level ACL, audit log, rate limiting, online users & ARQ monitor |
-| Model gateway & model square | Unified onboarding, dispatch and governance of multi-vendor models | OpenAI-compatible entry, 12 capabilities × 3 providers, apply/approve, API keys |
-| Workflow orchestration | Break complex tasks into visual flows | 21 node types, submit contract, human approval, SSE/WS, memory, function calling |
-| Knowledge base & RAG | Feed answers precise retrieved content | three kb types, hybrid retrieval, graph enhancement, RAGAS eval, open API |
-| Deep exploration (Harness) | Let the agent actually run tasks and deliver results | AgentScope ReAct + per-user cloud sandbox, persistent workspace, inline preview & artifact delivery |
-| Execution engine & infrastructure | A high-concurrency, horizontally scalable runtime | four arq pipelines, unified storage (local/NAS/OSS), Nacos, trace-id |
+<video src="./docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4" controls width="100%" type="video/mp4"></video>
+
+**Engineering choices** (deliberately not expanded here): Python 3.11 + fully async FastAPI · SQLAlchemy 2.0 · Pydantic v2 · Vue 3.5 + vben v5 · MySQL / Redis / ES / Neo4j / OSS · arq sharded queues (`crc32 % shards` stable routing, scale by adding processes) · AgentScope ReAct + self-hosted OpenSandbox · official MCP SDK · Nacos for registry and config, with no connection string hard-coded anywhere.
 
 ---
 
-## 2. Capabilities in detail
+## 📌 Development status (honest)
 
-### 2.1 RBAC & operations foundation
-- **A permission point *is* a menu row** (`menu_type=3`): one dataset drives both front-end button visibility and backend `@has_permission`; ADMIN bypasses checks. Five data scopes (all / dept & below / own dept / self only / custom dept set).
-- **Row-level ACL, one engine platform-wide**: seven resource types (knowledge base / document / workflow / template / tool / skill / MCP connection) granted per action to user / role / department (with sub-tree) / user group / everyone; the decision is `ADMIN ∪ owner ∪ data scope ∪ explicit grant`. `acl_router` is the single read/write surface and `resource_guard` the single evaluator — list push-down / per-row button / 403 all consume the same rule set, never hand-written twice.
-- JWT + Redis session revoked on logout; end-to-end `x-trace-id` with auto-masked sensitive fields; per-module hot-reloadable rate limits; force-logout and the four-pipeline ARQ monitor.
+**✅ Done, usable today**: `service_gateway` (incl. the AI model gateway), `service_system` (RBAC / ACL / model square / monitors), `service_login`, `service_workflow` (canvas / 21 nodes / submit / approval / memory), `service_rag` (three kb types / hybrid retrieval / graph pipeline / RAGAS / subscriptions / open API), `service_harness` (four orchestration modes + persistent cloud sandbox / timeline / AskUser / artifact rendering / execution trace), the four arq pipelines, and the `ui-ai` front end.
 
-### 2.2 AI model gateway & model square
-- **OpenAI-compatible entry** `POST /api/model`: api-key auth → model consistency check → QPS + daily quota → vendor call → streaming SSE / plain JSON.
-- **12 model capability types × 3 providers** (OpenAI-compatible / DashScope / Zhipu): text generation, embeddings, rerank, image & video understanding, OCR, text-to-image, text/image-to-video, text-to-audio, audio-to-text, …
-- Capability flags `supports_stream / thinking / function_call` are registered per model and anything unregistered is never sent out; the full square lifecycle (onboard → apply → approve → API key → connectivity test → online/offline toggle) plus an in-browser multi-model playground.
+**📋 Planned — empty package skeletons, do not read as features**: `service_datasets`, `service_train`, `service_inference`, `service_eval_model`, `service_notebook` — they reserve a package directory, a rate-limit bucket name and a gateway alias, nothing more.
 
-### 2.3 Workflow / agent orchestration
-- Visual canvas `{nodes, edges}`: draft / publish / version snapshot / rollback / duplicate, with strict graph validation before publish (reachability, ports, required params, cycles).
-- **21 node types**: boundary, AI (LLM / classifier / parameter extractor), control (IF / loop / parallel / assigner / aggregator / reply / **approval**), data (template / code / list / document extractor / knowledge retrieval), external (HTTP / tool / MCP / **sub-workflow**).
-- **The execution contract has exactly three concepts**: `executionId` / `pendingApprovals` / `submit` — first run, continue, re-run and answering an approval are all the same `submit`; human approvals bubble up from nested sub-workflows via a one-shot `approvalToken`.
-- WebSocket + SSE + DB replay, pause TTL watchdog, per-node timeout, global job idempotency, multi-turn memory (drop / auto-compress), function calling (an LLM node mounts tools / MCP / sub-workflows).
-
-### 2.4 Knowledge base & RAG (with retrieval evaluation)
-- **Three knowledge-base types**: document / image-text / audio-video, each with per-library default retrieval params and generation model; the table, the ES indexes and the Neo4j graph are kept in sync by the service layer.
-- Parsing & chunking: `common_file_parser` with two engines (native pypdf/docx/xlsx… · minerU private HTTP) + auto dispatch and 8 chunking strategies; chunks are vectorized into ES `rag_knowledge_chunk`.
-- Hybrid retrieval: BM25 + 1024-dim dense kNN fused with per-request weights · rerank chosen per request · an optional LightRAG-style graph path merged (entity/relation projection into `rag_kg_vector`).
-- **Knowledge-graph pipeline (graphflow, split from ragflow)**: walks every chunk through the LLM to mine entities/relations into Neo4j — far slower than parsing, so it runs on its own queue and `arq_graphflow` worker instead of starving rag ingestion slots; failed reruns default to checkpoint resume (only re-extract the batches that failed).
-- RAGAS evaluation on 5 metrics + three latency phases, run async on ARQ; open retrieval API (API-key + rate limit, up to 100 files per call).
-
-### 2.5 Deep exploration (Harness agent)
-- **AgentScope ReAct agent**: every turn is enqueued to its own `harness_queue`, holding one model stream + one sandbox session per turn, fully isolated from workflow / ragflow / graphflow.
-- **One cloud sandbox per user + a persistent workspace** (self-hosted OpenSandbox): idempotent `workspace_id`, a custom image that ships the gateway venv (first-time bootstrap skipped); the workspace mounts a **persistent volume** per user (a host NAS directory mapped to the container's `/workspace`) — **deliverables survive even after the server destroys/rebuilds the sandbox on its max-lifetime limit**; when a cached handle goes stale it is probed against the control plane and, if not `running`, evicted and rebuilt so the handle is genuinely usable.
-- **Streaming timeline chat**: thinking / tool calls / answers render in frame-arrival order, each segment collapsible; SSE frame protocol `turn.started / text.delta / thinking.delta / tool.started / tool.completed / turn.artifacts / turn.nudge / turn.completed|interrupted|failed`.
-- **Human-in-the-loop (AskUser)**: the agent can pause mid-turn to ask for a parameter/confirmation and resume from the breakpoint; manual interrupt is supported with the terminal status owned by the message row; AgentState lives in Redis so API and worker processes hand turns across processes.
-- **Upload optimization**: uploads go through the backend's dedicated `write_file` writing raw bytes directly (no shell, no single-arg size limit, no base64 chunk/decode overhead); downloads read whole raw bytes via `read_file` (the exec channel truncates big stdout); large files go through object storage / OSS.
-- **Final-artifact auto-rendering**: at the end of a turn the agent explicitly registers deliverables with `present_output`, which emits a `turn.artifacts` frame persisted with the message; the chat renders them as clickable **file cards** and the right-hand workspace gives **multi-format inline preview** (image / PDF / audio-video / Markdown / code / CSV / HTML / text), auto-expanding to preview the first artifact when it arrives for the current session's turn.
-- Mountable resources: skills (SKILL.zip seeded into the sandbox `skills/` partition), tools, MCP connections, knowledge-base retrieval — ACL-checked with the same engine as the picker; each turn can carry its own model & mount config.
-
-### 2.6 Execution engine & infrastructure
-- arq + Redis sharded queues, **four pipelines consuming independently** (workflow / ragflow / graphflow / harness); routed by `crc32(task_id) % shardCount` so one execution_id / doc_id / turn always lands on the same shard, multi-process scalable; the shard count lives in Redis so the monitor page can resize on the fly.
-- **Storage abstraction** `StorageBackend`: local directory / Aliyun OSS (SDK V2 async) switched via the Nacos `storage:` section or env vars, and the sandbox persistent volume can be backed by a host NAS mount; **diskless** — the backend only moves bytes, parsing happens in memory.
-- Nacos owns every environment difference (register + pull config on start, no hard-coded address); loguru + `x-trace-id` surviving gateway → service → worker.
+**⚠️ A gap we own**: **agent-level evaluation and auto-tuning** (eval-set management, batch runs with version diffing, promoting live conversations into samples, automatic prompt/orchestration improvement suggestions) **does not exist yet** — that is what the 🚧 rows above mark. What we do have is *retrieval*-layer scoring (five RAGAS metrics); we are a full loop behind HiAgent and Aliyun AgentStudio here, and it is roadmap item #1.
 
 ---
 
-## 3. Quick start
+## 🗺 Roadmap
 
-### Requirements
-
-| Dependency | Version | Purpose |
-|---|---|---|
-| Python | 3.11+ | Back end |
-| Node.js / pnpm | 20.12+ / 10+ | Front-end build |
-| MySQL | 8.x | Business data |
-| Redis | 5+ (7.x recommended) | Sessions / rate limits / queues |
-| Nacos | 2.x+ | Registry + config centre, **mandatory** |
-| Aliyun OSS / NAS | optional | Object storage / sandbox persistent volume |
-| OpenSandbox Server | self-hosted (optional) | Sandbox runtime for deep exploration; not needed if the feature stays off |
-
-### Initialising a fresh environment (four steps)
-
-1. **Create the schema and seed data** — one file covers 28 business tables plus role / admin / department / menu / permission seeds, safe to re-run (`CREATE TABLE IF NOT EXISTS`, every seed is `INSERT IGNORE`):
-   ```bash
-   mysql --default-character-set=utf8mb4 -h <host> -u root -p < sql/v2_init.sql
-   ```
-2. **Create the Nacos configs** — one per `data_id` = service name (`service_system/login/workflow/rag/gateway/harness` and `arq_workflow/arq_ragflow`), copying `sql/old/init_nacos.yaml` and changing connection details. Key points: each `arq_*` `redis.url` must match the producer service's Redis or jobs go unconsumed; graphflow adds no new `data_id` (it reads the `arq_ragflow` section, only the queue name is separate); deep exploration needs the `service_harness` section (opensandbox / agentscope / skills).
-3. **Start the back end** — six services plus the four worker pipelines; see "Running locally" or "Docker".
-4. **Start the front end** — `pnpm build:antd` produces static files; serve them with nginx and proxy `/api` to the gateway.
-
-Initial account `admin / Admin@123` — **change the password right after the first login**. For an existing database, run the incremental scripts under `sql/` by version to catch up on columns and permission points.
-
-### Running locally
-
-```bash
-pip install -r requirements.txt
-
-python -m service.service_gateway.gateway      # :18000
-python -m service.service_system.system        # :9001
-python -m service.service_login.login          # :9004
-python -m service.service_workflow.workflow    # :9003
-python -m service.service_rag.rag              # :9002 (needs ES + Neo4j)
-python -m service.service_harness.harness      # :9005 (needs an OpenSandbox server)
-
-# arq workers: -t is required, one process group per pipeline (fully separated queues)
-python -m arq_tasks.run_workers -t workflow  -n 4 -p 1
-python -m arq_tasks.run_workers -t ragflow   -n 2 -p 1
-python -m arq_tasks.run_workers -t graphflow -n 2 -p 1
-python -m arq_tasks.run_workers -t harness   -n 2 -p 1
-
-cd ui-ai && pnpm install && pnpm dev:antd      # :5666 (already proxies /api → 127.0.0.1:18000)
-```
-
-### Docker
-
-One back-end image + one front-end image; **which process a container runs is decided by the injected `SERVICE_NAME`**. All-in-one via two compose files (bring the back end up first, then build/run the front end separately so a single `--build` never compiles both at once and OOMs the host):
-
-```bash
-cp docker/.env.example docker/.env   # fill in NACOS_ADDR
-docker compose -f docker/docker-compose.backend.yml up -d --build   # back end: 6 services + 4 workers (+ optional OpenSandbox)
-docker compose -f docker/docker-compose.ui.yml up -d --build        # front end: after the back end is up
-# open http://<host>:8080 (UI_PORT)
-```
-
-The compose files already cover every service and all four pipelines; per-container `docker run` examples, environment variables (`SERVICE_NAME` / `NACOS_ADDR` / `<service_name>_port` / `ARQ_WORKERS` / `SPLIT_NUMBER`, …) and start-up script details live in `docker/`, `scripts/` and the "Further reading" docs. The `k8s/` directory is reserved; no manifests yet.
+1. **Agent evaluation & auto-tuning (our biggest current gap)**: eval sets → batch runs with version diffing → one click to turn live conversations into samples → automatic prompt/orchestration improvement suggestions, so that shipping a new prompt stops being a manual guess-and-check loop
+2. Knowledge base: keep tuning the graph vector projection and retrieval fusion; deepen the audio-video layout; expand graphflow to more shards
+3. Agent orchestration: cross-team artifact sharing, finer scheduling and failure recovery (the four modes already run; this deepens them)
+4. Datasets / training / inference / evaluation / Notebook
+5. Kubernetes manifests and a Helm chart
 
 ---
 
-## 4. Tech stack
+## 🛠 Want it in your own environment?
 
-| Layer | Choice |
-|---|---|
-| Back end | Python 3.11 · FastAPI (fully async) · SQLAlchemy 2.0 + aiomysql · Pydantic v2 |
-| Process & deploy | gunicorn + UvicornWorker · Docker · Nacos (registry / config centre) |
-| Data & middleware | MySQL 8.x · Redis · Aliyun OSS · Elasticsearch 8.x · Neo4j 5.x |
-| Async tasks | arq 0.28 sharded queues; the workflow / ragflow / graphflow / harness pipelines consume independently, multi-process scalable |
-| Agents | agentscope 2.x (ReAct + workspace/skill framework) · self-hosted OpenSandbox cloud sandbox (one persistent workspace per user) · official MCP Python SDK |
-| Retrieval | two ES indexes `rag_knowledge_chunk` + `rag_kg_vector`: BM25 + 1024-dim dense kNN with per-request weights · rerank chosen per request · an optional graph retrieval path merged in |
-| Document parsing | `common_file_parser`: native + minerU two engines + auto selection, 8 chunking strategies |
-| Evaluation | RAGAS 5 metrics, with a home-grown langchain-core adapter wiring this repo's model services into the judge |
-| Communication | httpx global connection pool (HTTP/2) · WebSocket · SSE (sse-starlette) |
-| Front end | Vue 3.5 · TypeScript · Vite · vben v5 (pnpm + turbo monorepo) · ant-design-vue · Vue Flow · CodeMirror/Monaco |
-| AuthZ/AuthN | JWT + Redis session · dual-channel API key · RBAC permission points |
+**→ Deployment lives here: [docs/DEPLOY.en.md](docs/DEPLOY.en.md)** ([中文](docs/DEPLOY.md))
+
+One page covers: requirements, the single-SQL initialisation, Nacos essentials, running locally, Docker Compose, the sandbox image and persistent-volume mount, project layout and runtime topology.
 
 ---
 
-## 5. Project layout
+## 💬 Community
 
-```
-├── common/            # shared layer: app bootstrap / nacos / middleware / permission / model / parser / storage / pools
-├── service/           # business micro-services, one port each
-│   ├── service_gateway/   :18000 routing + auth + rate limit + AI model gateway
-│   ├── service_system/    :9001  RBAC + model square + ops monitors
-│   ├── service_login/     :9004  login / register
-│   ├── service_workflow/  :9003  orchestration (execution / workflow_engine / routers…)
-│   ├── service_rag/       :9002  knowledge base: configs / docs / retrieval / graph / eval / open API
-│   └── service_harness/   :9005  deep exploration: sessions/turns/SSE/sandbox file proxy + agent (ReAct / workspace factory / skill seeding)
-├── arq_tasks/         # worker settings for all four pipelines + task functions + multi-process launcher
-├── ui-ai/             # front end, vben v5 monorepo (apps/web-antd is the one we ship)
-├── scripts/           # start-up scripts, shared by containers and bare metal
-├── docker/            # Dockerfile (back end) · Dockerfile.ui (front end) · compose · nginx template
-├── sql/               # v2_init.sql (the only fresh-install entry) · init_nacos.yaml · old/ (historical incrementals)
-├── docs/              # design docs
-└── k8s/               # reserved
-```
+Issues and PRs are very welcome — attaching the execution trace of the offending turn makes bugs much faster to pin down.
 
----
+<table>
+<tr>
+<td width="50%">
 
-## 6. Architecture
+**Try it before deciding to install it**
 
-```
-Front end ui-ai (Vue3 + vben v5)  ── only calls /api/**, same-origin via vite/nginx, no CORS
-        │
-        ▼
-service_gateway :18000 ── the single external entry: Nacos discovery · JWT · rate limit · audit · x-trace-id · API key
-        │                       /api/model: OpenAI-compatible entry (key → quota → vendor → SSE)
-        ▼
-system :9001 · login :9004 · workflow :9003 · rag :9002 · harness :9005
-        │                       │ async execution (Redis sharded queue, four independent pipelines)
-        │   arq workflow · arq ragflow · arq graphflow · arq harness
-        ▼
-Infra  Nacos (registry + all business config) · MySQL · Redis · Aliyun OSS · ES · Neo4j · OpenSandbox (one persistent workspace per user)
-```
+🚀 http://8.146.233.56:12345
+`viewer` / `viewer`
 
-**Conventions that run through the codebase**: ① one `create_app` bootstraps every service, rolling back the Nacos registration if a dependency fails to initialise; ② authorise at the top, query raw at the bottom — ES/Neo4j/storage only query by the id allow-list handed down and never make permission decisions; ③ environment differences exist only in Nacos, no connection string in code; ④ storage moves bytes only, so swapping backends changes no code.
+📦 [GitHub](https://github.com/Anton2025-11-06/DRAGON-AI)
+🇨🇳 [Gitee mirror](https://gitee.com/Anton2022/dragon-ai)
+
+</td>
+<td width="50%">
+
+**WeChat for feedback / to join the user group**
+(mention DRAGON-AI)
+
+<img src="docs/img.png" width="180" alt="WeChat QR code" />
+
+</td>
+</tr>
+</table>
 
 ---
 
-## 7. Development progress
-
-**✅ Done (usable)**: `service_system` (RBAC / ACL / model square / monitors), `service_login`, `service_gateway` (incl. AI model gateway), `service_workflow` (canvas / 21 nodes / submit / approval / memory), `service_rag` (three kb types / hybrid retrieval / graphflow graph / RAGAS / open API), `service_harness` (ReAct + persistent cloud sandbox / timeline / AskUser / upload optimization / artifact auto-rendering), the four `arq_tasks` pipelines, `common_storage`, and the `ui-ai` front end.
-
-**📋 Planned (empty skeletons only — do not read as features)**: `service_datasets`, `service_train`, `service_inference`, `service_eval_model`, `service_notebook` — they reserve a package directory, a rate-limit bucket name and a gateway alias, nothing more.
-
----
-
-## 8. Roadmap
-
-1. Knowledge base: keep tuning the graph vector projection and retrieval fusion; deepen the audio-video layout; expand the graphflow worker to more shards
-2. **Multi-agent team orchestration**: evolve deep exploration from a single agent into multi-agent collaboration — compose several agents (each with its own role / model / tools / mounted resources) into a *team* with task delegation, message hand-off and shared sandbox artifacts
-3. Datasets / training / inference / evaluation / Notebook
-4. Kubernetes manifests and a Helm chart
-
----
-
-## 9. Further reading
-
-| Document | Content |
-|---|---|
-| `docs/workflow-execution-contract.md` | External contract and internal design of the execution domain (change it first before adding any external field) |
-| `docs/workflow-approval-memory.md` | Approval & memory state machines, review conclusions, implementation notes |
-| `docs/workflow-design.md` | Orchestration module design |
-| `docs/RAG知识库模块开发SPEC.md` | Requirements and design baseline of the knowledge-base (RAG) module |
-| `sql/v2_init.sql` | The only database initialisation entry for a fresh environment |
-| `sql/old/init_nacos.yaml` | Nacos config sample (what every `storage:` field means and how the arq pipelines stay in sync) |
-
----
-
-<p align="center">If this project helps you, a Star is appreciated ⭐ · Issues and PRs welcome</p>
+<p align="center">If this saved you a week of integration work, a Star is appreciated ⭐</p>

@@ -1,228 +1,198 @@
-# 🐉 DRAGON-AI — 完全开源的AI平台 无任何商业目的
+<div align="center">
 
-📺 **平台介绍视频**：[▶ 国外（GitHub）](https://github.com/Anton2025-11-06/DRAGON-AI/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) · [▶ 国内（Gitee）](https://gitee.com/Anton2022/dragon-ai/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4)
-<video src="./docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4" controls width="100%" type="video/mp4"></video>
+# 🐉 DRAGON-AI
 
-> 在线体验：`8.146.233.56:12345`（viewer / viewer） · 中文 / [English](README.en.md)
+**开源的企业级 AI 中台 —— 把「云端 AI 工作台」那套体验，搬回你自己的机房。**
 
-> 代码仓库：[GitHub](https://github.com/Anton2025-11-06/DRAGON-AI) · [Gitee（国内加速）](https://gitee.com/Anton2022/dragon-ai)
+模型网关 · 知识库 RAG · 知识图谱 · 工作流编排 · 会真跑代码的智能体 · 企业级权限治理
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Demo](https://img.shields.io/badge/在线体验-viewer%20%2F%20viewer-FF6A00)](http://8.146.233.56:12345)
+[![Stars](https://img.shields.io/github/stars/Anton2025-11-06/DRAGON-AI?style=social)](https://github.com/Anton2025-11-06/DRAGON-AI)
+[![Gitee](https://img.shields.io/badge/Gitee-国内加速-C71D23)](https://gitee.com/Anton2022/dragon-ai)
+
+<br/>
+
+### 👉 **[ 点 这 里 直 接 玩 · 什 么 都 不 用 装 ](http://8.146.233.56:12345)**
+
+账号 `viewer` · 密码 `viewer` · 只读演示号，功能随便点
+
+[中文](README.md) / [English](README.en.md)
+
+</div>
+
+> 一句话定位：**Dify 的编排 + RAGFlow 的知识库 + WorkBuddy 那套沙箱智能体 + 一套它们都没有的企业级权限治理** —— 同一个工作区、同一份账号体系、同一套 ACL 引擎。
+
+---
+
+## ⚡ 30 秒，先看数字
+
+**6** 个业务服务 ｜ **4** 条互不抢占的执行流水线 ｜ **21** 类工作流节点 ｜ **12** 类模型能力 × **3** 家供应商 ｜ **4** 种智能体协作模式 ｜ **5** 类 MCP 认证形态 ｜ **7** 类资源共享一套 ACL 引擎 ｜ **5** 项 RAGAS 检索评测指标 ｜ **28** 张表一条 SQL 初始化
+
+---
+
+## 🔥 它能替你干什么
+
+- 🤖 **甩一句话，还一份成果** —— 深度探索智能体在**只属于你的云沙箱**里装依赖、写代码、跑命令、查资料，报告和数据文件直接落在右侧工作区，点开就能预览下载。
+- 📚 **把公司文档变成有出处的答案** —— 文档 / 图文 / 音视频三类知识库，BM25 + 向量 + 重排 + 图谱四路混合检索，回答带引用来源，还能**给检索本身打分**（内置 RAGAS 五指标）。
+- 🔁 **把跨部门流程固化成 API** —— 可视化画布 21 类节点，含**人工审批节点**与子工作流嵌套；执行契约只有三个概念：`executionId` / `pendingApprovals` / `submit`。
+- 🧩 **一个地址管住全公司的模型** —— OpenAI 兼容入口 + 模型广场：接入 → 申请 → 审批 → 发 Key → 限额/QPS → 连通性测试 → 动态上下线，全程留痕。
+- 🔌 **国产平台连不上？这里连得上** —— MCP 连接器支持 NONE / STATIC / OAUTH / DEVICE / **CLI** 五类认证：钉钉、飞书这类非标 IdP（JSON 请求体、驼峰字段、可关 PKCE）可配；必须跑厂商 CLI 才能登录的，也能在沙箱里扫码登录、一键真登出。
+- 📤 **知识库能直接喂给外部 Agent** —— 一键把检索发布成 REST 或 MCP 服务（Streamable HTTP / SSE），外部智能体拿 token 订阅；工具入参按订阅画像**动态裁剪**，生效模式与忽略项全部回显。
+
+---
+
+## 🎯 对标同类产品：别人有的我有，别人没有的我有
+
+只挑真正需要放在一起比的：**表 A** 是「一句话出成果」的云端工作台与企业级 Agent 平台，**表 B** 是低代码编排与知识库框架。体验上追 A，工程与治理上比 B。
+
+> 图例：✅ 已具备 ｜ ⚠️ 部分具备或需商业版 ｜ ❌ 公开资料未见 ｜ 🚧 **我们已在路线图、尚未落地**
+
+### A. 云端工作台 / 企业级 Agent 平台
+
+| 能力 | **DRAGON-AI** | WorkBuddy | 毕昇 BISHENG | MaxKB | 阿里云 AgentStudio |
+|---|:--:|:--:|:--:|:--:|:--:|
+| 产品形态 | 自托管开源中台 | 云 + 桌面客户端，不开源 | 开源，可私有化 | 开源社区版 + 专业版 | 阿里云托管（专属版可进机房） |
+| 甩一句话拿到可交付成果 | ✅ 每用户一只云沙箱真跑代码 | ✅ 100+ 内置专家并行 | ✅ Task Mode 交付 PPT / Excel / Word | ⚠️ 以工作流拼装为主 | ✅ 托管运行 + 断点续跑 |
+| **成果跨会话留存 + 多格式在线预览** | ✅ 持久卷，回收重建不丢 | ⚠️ 主要落本机 | ❌ | ❌ | ⚠️ 平台侧会话存储 |
+| 企业知识库（多模态 + 引用溯源） | ✅ 文档 / 图文 / 音视频 | ⚠️ 以本地文件为主 | ✅ 知识空间 + 文件级权限 | ✅ | ✅ 百炼知识库 |
+| 知识图谱增强检索 | ✅ 独立流水线 + 断点续抽 | ❌ | ❌ | ❌ | ⚠️ |
+| **检索质量可评测（RAGAS 五指标）** | ✅ 内置 | ❌ | ⚠️ 自有评测 | ⚠️ 应用评测 | ⚠️ 平台评测体系 |
+| 🚧 **Agent 应用级评测与自动化调优**（评测集 · 版本对比 · 回归跑批 · 数据回流） | 🚧 路线图 | ⚠️ 企业版治理 | ✅ AgentOps | ⚠️ 应用评测 | ✅ 评测 + 观测 + 自动优化 |
+| 可视化工作流编排 | ✅ 21 节点 + 人工审批 + 子流程 | ⚠️ | ✅ 循环 / 并行 / 批处理 | ✅ 25+ 节点含代码执行 | ✅ |
+| **模型自选与分发治理** | ✅ 自带 Key，申请-审批-发 Key-配额-上下线 | ❌ 平台选定 | ⚠️ 模型纳管 + 配额 | ⚠️ 模型接入 | ⚠️ 平台内多模型 |
+| 企业权限与治理 | ✅ 7 类资源一套 ACL + 部门树 + 五级数据范围 + 审计 + 限流 | ⚠️ 企业版能力 | ✅ RBAC + ReBAC + SSO + 审批 + 审计 | ✅ 工作空间 + 角色 + 用户组授权 | ✅ 云上 RAM 体系 |
+| 把知识 / 能力发布给外部 Agent | ✅ REST + MCP 双向，入参按订阅画像裁剪 | ⚠️ MCP / Skills | ✅ 应用发布 API | ⚠️ 对外 API | ✅ 生态网关 + MCP 广场 |
+| **国产非标 IdP 与厂商 CLI 登录** | ✅ 5 类 MCP 认证，含沙箱内跑 CLI + 一键真登出 | ⚠️ 自家生态 | ⚠️ | ⚠️ | ⚠️ 自家生态 |
+| **每步执行链路溯源**（token / 耗时 / 命中来源） | ✅ 一轮几百行 span | ⚠️ | ⚠️ | ⚠️ 运行日志 | ✅ 观测体系 |
+| 源码可控、可自行扩展 | ✅ Apache-2.0，无附加条款 | ❌ 不开源 | ✅ Apache-2.0 | ⚠️ GPLv3，二开有传染性 | ❌ 云服务 |
+| 成本形态 | 一台服务器 + 自己的模型 Key | Token 订阅 | 自有机 + 人力 | 自有机 / 专业版订阅 | 按量计费 |
+
+### B. 低代码编排与知识库框架
+
+| 能力 | **DRAGON-AI** | Dify | RAGFlow | HiAgent |
+|---|:--:|:--:|:--:|:--:|
+| 许可与私有化 | ✅ Apache-2.0，无附加限制 | ⚠️ 附加条款（多租户 SaaS / 保留标识） | ✅ Apache-2.0 | 商业授权，支持全栈私有化 |
+| 可视化工作流编排 | ✅ 21 节点 | ✅ | ✅ | ✅ 高 / 低代码混合 |
+| 知识库 + 混合检索 + 重排 | ✅ 四路混合 | ✅ | ✅ 深度文档解析 | ✅ |
+| 知识图谱增强检索 | ✅ 独立流水线 + 断点续抽 | ❌ | ✅ GraphRAG | ⚠️ |
+| **检索质量可评测（RAGAS 五指标）** | ✅ 内置 | ❌ | ❌ | ⚠️ 自有评测 |
+| 🚧 **Agent 应用级评测与自动化调优** | 🚧 路线图 | ⚠️ 日志 + 标注数据集 | ❌ | ✅ Agent DevOps 全链路 |
+| **智能体真跑代码的沙箱** | ✅ 每用户一只持久云沙箱 | ⚠️ code 节点沙箱 | ⚠️ | ✅ 沙箱任务隔离（会话级） |
+| **沙箱产物持久化 + 多格式在线预览** | ✅ 持久卷，重建不丢 | ❌ | ❌ | ❌ |
+| 多智能体协作 | ✅ 单 / 团队 / 目标 / SOP 四模式 | ⚠️ agent 节点 | ⚠️ | ✅ 多智能体集群调度 |
+| 人在环（要参数 / 待确认后续跑） | ✅ AskUser + 断点恢复 | ⚠️ | ⚠️ | ⚠️ |
+| **每步执行链路溯源** | ✅ 一轮几百行可查 | ⚠️ 日志 / 可观测插件 | ⚠️ | ✅ Agent DevOps 观测 |
+| **模型分发治理**（申请-审批-Key-配额-上下线） | ✅ | ❌ | ❌ | ⚠️ 模型统一接入 + 配额 |
+| **资源级 ACL**（7 类资源 × 用户/角色/部门/用户组/全员） | ✅ 一套引擎 | ⚠️ 空间角色 | ⚠️ | ✅ 企业版 RBAC + 多租户 + SSO |
+| MCP：既能连别人，也能把自己发出去 | ✅ 双向 + 5 类认证 | ✅ 只连 | ⚠️ | ✅ MCP 网关 + 插件双向 |
+| OpenAI 兼容统一入口（12 类模型能力） | ✅ | ⚠️ 应用 API | ❌ | ⚠️ |
+
+> **一句话收口**：A 表里我们做的是「WorkBuddy 那套体验，装进你自己的机房」；B 表里比的是「同样开源可自托管，但把检索评测、模型分发和权限治理做全了」。
+>
+> 两张表基于各产品**公开版本**的常见能力理解，迭代很快、必有出入——觉得标错了欢迎提 Issue，我们改。
+
+### 🏆 四件「别家不太有的」
+
+1. **沙箱是持久的，工作区是你的。** 不是「临时容器跑完就扔」：按用户挂持久卷，装好的依赖、技能包、产出物跨会话存在，沙箱被平台回收重建也还在。
+2. **检索质量是个可度量的指标，不是玄学。** RAGAS 五项（忠实度 / 答案相关性 / 上下文精确率 / 上下文召回率 / 答案正确性）+ 召回·生成·打分三段耗时，后台异步跑完直接看趋势。（说的是**检索层**；**Agent 层**的评测集与自动化回归我们还没有，见路线图第 1 条。）
+3. **模型是「发」下去的，不是「配」下去的。** 申请、审批、发 Key、限额、连通性测试、动态上下线一整套企业分发流程；12 类能力（含 OCR、文生图、图生视频、语音互转）统一走 OpenAI 兼容口。
+4. **权限只有一套引擎，且三处同源。** 七类资源共享同一份判定：`ADMIN ∪ 归属人 ∪ 数据范围 ∪ 显式授权`；列表下推、行内按钮、403 三处吃同一条规则 —— 不会出现「接口拦了、按钮还亮着」。企业权限做得最接近的是毕昇（RBAC + ReBAC + 文件级授权）和 HiAgent（企业版 RBAC / 多租户 / SSO），差别在我们把**模型分发**（申请-审批-发 Key-配额-上下线）也并进了同一套引擎与同一份审计。
+
+---
+
+## 🕹 深度探索：为什么说它是 WorkBuddy 类工作台的平替
+
+| 你会看到什么 | 背后是什么 |
+|---|---|
+| 思考、工具调用、回复按到达顺序**交错成一条时间线**，逐段可折叠 | SSE 帧协议 + 每轮独立流，切走再切回来实时片段不丢 |
+| 智能体中途**停下来问你要参数**，答完从断点继续 | AskUser 人在环，AgentState 存 Redis 跨进程交接 |
+| 收尾自动把交付物渲染成**文件卡片**，工作区多格式预览 | `present_output` 登记 → `turn.artifacts` 落库 → 图片 / PDF / 音视频 / Markdown / 代码 / CSV / HTML 内联预览 |
+| 需要你去外部页面授权（设备码那类），**卡片直接给链接并自动开新标签** | `present_link` + `turn.links` 帧，一次性链接不落库 |
+| 想接的 MCP 连接器没认证？弹窗里**当场扫码 / 当场跑 CLI 登录**，登完自动把勾补上 | 五类认证 + 沙箱执行通道 + 认证状态实时核对 |
+| 每一轮都能展开看**哪个模型、第几轮 ReAct、多少 token、多久、命中了哪些来源** | 执行链路 span 溯源，模型与工具逐步记账 |
+
+挂载的资源（技能包 / 工具 / MCP 连接器 / 知识库检索）**每轮可换**，与选择器同源做 ACL 校验；提问还能排队、拖拽改序、边跑边发下一句。
+
+---
+
+## 🏢 企业级治理：与同类最大的分水岭
+
+- **权限点即菜单**：一份数据同时驱动前端按钮显隐与后端 `@has_permission`，五级数据范围（全部 / 本部门及以下 / 本部门 / 仅本人 / 自定义部门集）。
+- **审计与限流**：全链路 `x-trace-id` 贯穿网关 → 服务 → worker，敏感字段自动脱敏；模块桶级限流热加载；在线用户可踢，四条流水线可观测。
+- **多租户不靠 workspace 糊弄**：用户 / 角色 / 部门树 / 用户组四种主体 + 动作粒度授权，全员可见也是一种显式授权。
+- **登录态即时失效**：JWT + Redis，登出即吊销，不用等 token 自然过期。
+
+---
+
+## 🧱 架构一图流
 
 ![DRAGON-AI 总体架构](docs/项目总体架构.drawio.png)
 
-> 把 **模型网关、知识库 RAG、知识图谱、工作流编排、深度探索智能体（Harness）与企业级 RBAC** 收进同一个工作区，数据、模型与权限都由你自己掌握。
+📺 **3 分钟介绍视频**：[▶ GitHub](https://github.com/Anton2025-11-06/DRAGON-AI/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4) · [▶ Gitee 国内加速](https://gitee.com/Anton2022/dragon-ai/raw/master/docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4)
 
+<video src="./docs/AI%E4%B8%AD%E5%8F%B0%E4%BB%8B%E7%BB%8D.mp4" controls width="100%" type="video/mp4"></video>
 
-> 本 README 与代码同步维护：**标「已开发」的都能跑，标「规划中」的请当作不可用**。
-
----
-
-
-
-
-## 一、核心能力
-
-| 模块 | 解决的问题 | 代表能力 |
-|---|---|---|
-| 权限与运营底座 | 多人环境下的能力、权限与运行治理 | RBAC、资源级 ACL、审计日志、限流、在线用户与 ARQ 监控 |
-| 模型网关与模型广场 | 统一接入、分发、治理多供应商模型 | OpenAI 兼容入口、12 类能力 × 3 供应商、申请审批、API Key |
-| 工作流编排 | 把复杂任务拆成可视化流程 | 21 类节点、submit 契约、人工审批、SSE/WS、记忆、函数调用 |
-| 知识库与 RAG | 为回答提供精准检索内容 | 三类库、混合检索、图谱增强、RAGAS 评测、开放 API |
-| 深度探索（Harness） | 让智能体真正执行任务并交付成果 | AgentScope ReAct + 每用户云沙箱、持久化工作区、在线预览与产物交付 |
-| 执行引擎与基础设施 | 高并发、可横向扩展的运行底座 | arq 四流水线、统一存储（本地/NAS/OSS）、Nacos、trace-id |
+**技术取向**（细节不铺开）：Python 3.11 + FastAPI 全异步 · SQLAlchemy 2.0 · Pydantic v2 · Vue 3.5 + vben v5 · MySQL / Redis / ES / Neo4j / OSS · arq 分片队列（`crc32 % 分片` 稳定路由，横向只加进程）· AgentScope ReAct + 自托管 OpenSandbox · MCP 官方 SDK · Nacos 统一注册与配置，代码里不写死一个连接串。
 
 ---
 
-## 二、能力概览
+## 📌 开发进度（诚实标注）
 
-### 1. 权限与运营底座（企业级 RBAC）
-- **权限点即菜单**（`menu_type=3`）：一份数据同时驱动前端按钮显隐与后端 `@has_permission`，ADMIN 直放；五级数据权限（全部 / 本部门及以下 / 本部门 / 仅本人 / 自定义部门集）。
-- **资源级 ACL，全平台一套引擎**：知识库 / 文档 / 工作流 / 模板 / 工具 / 技能 / MCP 连接七类资源，按动作粒度授权到 用户 / 角色 / 部门（含下级）/ 用户组 / 全员；判定 = `ADMIN ∪ 归属人 ∪ 数据范围 ∪ 显式授权`。`acl_router` 是唯一读写口、`resource_guard` 单点求值，列表下推 / 行内按钮 / 403 三处共用同一份规则，绝不再手写第二份。
-- JWT + Redis 登录态即时失效；全链路 `x-trace-id`、敏感字段自动脱敏；模块桶级限流热加载；在线会话踢出与 ARQ 四流水线监控。
+**✅ 已开发，能直接用**：`service_gateway`（含 AI 模型网关）、`service_system`（RBAC / ACL / 模型广场 / 监控）、`service_login`、`service_workflow`（画布 / 21 节点 / submit / 审批 / 记忆）、`service_rag`（三类库 / 混合检索 / 图谱流水线 / RAGAS / 知识订阅 / 开放 API）、`service_harness`（四模式编排 + 持久化云沙箱 / 时间线 / AskUser / 产物渲染 / 链路溯源）、四条 arq 流水线、`ui-ai` 前端。
 
-### 2. AI 模型网关与模型广场
-- **OpenAI 兼容统一入口** `POST /api/model`：api-key 鉴权 → 模型一致性校验 → QPS + 日限额 → 厂商直连 → 流式 SSE / 非流式 JSON。
-- **12 类模型能力 × 3 家供应商**（OpenAI 兼容 / 通义千问 / 智谱）：文生文、向量、重排、图文/视频理解、OCR、文生图、文/图生视频、文生音频、音频转文字等。
-- 能力位 `supports_stream / thinking / function_call` 在模型管理登记，未登记不外发入参；模型广场全流程：接入 → 申请 → 审批 → API Key → 连通性测试 → 动态上下线；网页端多模型对话体验。
+**📋 规划中，只是空包骨架**（别当能力看）：`service_datasets`、`service_train`、`service_inference`、`service_eval_model`、`service_notebook` —— 只预留了包目录、限流桶名与网关别名，无任何接口。
 
-### 3. 工作流 / 智能体编排
-- 可视化画布 `{nodes, edges}`：草稿 / 发布 / 版本快照 / 回滚 / 复制，发布前严格图校验（连通性、端口、必填、环路）。
-- **21 类节点**：边界、AI（LLM / 分类器 / 参数提取器）、控制流（IF / 循环 / 并行 / 赋值 / 聚合 / 回复 / **审批**）、数据（模板 / 代码 / 列表 / 文档提取 / 知识检索）、外部（HTTP / 工具 / MCP / **子工作流**）。
-- **执行契约只有三个概念**：`executionId` / `pendingApprovals` / `submit`——首跑、续跑、重跑、答审批都是同一个 `submit`；人工审批含嵌套冒泡、`approvalToken` 一次性凭据。
-- WebSocket + SSE + DB 回放、暂停 TTL 看门狗、单节点超时、任务全局幂等、多轮记忆（可丢弃/自动压缩）、函数调用（LLM 可挂工具 / MCP / 子工作流）。
-
-### 4. 知识库与 RAG（含检索评测）
-- **三类知识库**：文档库 / 图文库 / 音视频库分型配置；库表 + ES 双索引 + Neo4j 图谱三份状态由服务层统一维护。
-- 解析切片：`common_file_parser` 双引擎（native：pypdf/docx/xlsx… · minerU 私有化 HTTP）+ auto 调度、8 种分块策略，切片经向量模型入 ES `rag_knowledge_chunk`。
-- 混合检索：BM25 + 1024 维 dense_vector kNN 按请求动态加权 · 重排模型按请求选 · 可叠加 LightRAG 式图谱检索一路（实体/关系投影入 `rag_kg_vector`）。
-- **图谱流水线（graphflow，独立于 ragflow）**：逐批走大模型抽实体/关系入 Neo4j，单篇远慢于解析，拆到独立队列与 `arq_graphflow` worker 避免占满 rag 并发槽位；失败重跑默认断点续抽（只补没抽成的批，不重烧已完成调用）。
-- RAGAS 评测 5 大指标 + 三段耗时（召回 / 生成 / 打分），后台异步；开放检索 API（API Key + 限流，单次 ≤100 文件）。
-
-### 5. 深度探索（Harness 智能体）
-- **AgentScope ReAct 自主智能体**：对话轮次投递到专属 `harness_queue` 异步消费，每轮占一条模型流 + 一个沙箱会话，与 workflow / ragflow / graphflow 完全隔离。
-- **每用户独立云沙箱 + 持久化工作区**（OpenSandbox 自托管）：`workspace_id` 幂等复用、自建镜像自带网关 venv、首建跳过分钟级引导；工作区按用户挂**持久卷**（宿主机 NAS 目录映射到容器 `/workspace`）——**沙箱被服务端按最大存活时间销毁/重建后产出物仍在**；缓存句柄陈旧时向控制面探活、非 running 则逐出重建，保证句柄确实可用。
-- **流式时间线对话**：思考 / 工具调用 / 回复按帧到达顺序交错呈现、逐段可折叠；SSE 帧协议 `turn.started / text.delta / thinking.delta / tool.started / tool.completed / turn.artifacts / turn.nudge / turn.completed|interrupted|failed`。
-- **人在环 AskUser**：执行中可打断向用户要参数/确认后从断点恢复，也支持手动中断，消息行终态为准、幂等收尾；AgentState 存 Redis，API 与 worker 跨进程交接。
-- **文件上传优化**：上传经后端专用 `write_file` 直写原始字节（不经 shell、不受单命令行参数上限、无 base64 分块/解码开销）；下载经 `read_file` 整份读原始字节（避开命令通道截断大 stdout）；大文件走对象存储 / OSS。
-- **最终输出物自动渲染**：智能体收尾用 `present_output` 显式登记交付物 → `turn.artifacts` 帧随消息落库 → 对话内渲染成可点击**文件卡片**，右侧工作区**多格式在线预览**（图片 / PDF / 音视频 / Markdown / 代码 / CSV / HTML / 文本）；本会话该轮首个产物到达时自动展开预览。
-- 挂载资源：技能（SKILL.zip 种入沙箱 `skills/` 分区）、工具、MCP 连接、知识库检索——与选择器同源 ACL 校验，每轮可携带模型与挂载配置。
-
-### 6. 执行引擎与基础设施
-- arq + Redis 分片队列，**workflow / ragflow / graphflow / harness 四条流水线独立消费、互不抢占**；`crc32(task_id) % 切片数` 稳定路由，多进程横向扩展；切片数存 Redis 而非 Nacos，监控页改完即时生效。
-- **统一存储抽象** `StorageBackend`：本地目录 / 阿里云 OSS（SDK V2 异步）按 Nacos `storage:` 段或环境变量切换，沙箱持久卷可由宿主机 NAS 挂载；**无盘化**——后端只搬字节，文档解析在内存做。
-- Nacos 一个地方管所有环境差异，启动即注册 + 拉配置，代码不写死任何地址；loguru + `x-trace-id` 贯穿网关 → 服务 → worker。
+**⚠️ 认下的短板**：**Agent 应用级评测与自动化调优**（评测集管理、批量跑批与版本对比、线上对话回流成样本、提示词与编排的自动优化建议）目前**没有**——两张表里标 🚧 的就是这一项。我们已有的是检索层评测（RAGAS 五指标），离 HiAgent、阿里云 AgentStudio 这类商业平台的 Agent DevOps 闭环还差一整块，已列为路线图第一项。
 
 ---
 
-## 三、快速开始
+## 🗺 路线图
 
-### 环境要求
-
-| 依赖 | 版本 | 用途 |
-|---|---|---|
-| Python | 3.11+ | 后端 |
-| Node.js / pnpm | 20.12+ / 10+ | 前端构建 |
-| MySQL | 8.x | 业务数据 |
-| Redis | 5+（建议 7.x） | 登录态 / 限流 / 队列 |
-| Nacos | 2.x+ | 注册 + 配置中心，**必须有** |
-| 阿里云 OSS / NAS | 可选 | 对象存储 / 沙箱持久卷 |
-| OpenSandbox Server | 自托管（可选） | 深度探索沙箱；不开该功能可不部署 |
-
-### 新环境初始化（四步）
-
-1. **建库灌种子** —— 一份文件搞定 28 张业务表 + 角色 / 管理员 / 部门 / 菜单 / 权限点，重复执行安全（建表 `IF NOT EXISTS`、种子 `INSERT IGNORE`）：
-   ```bash
-   mysql --default-character-set=utf8mb4 -h <host> -u root -p < sql/v2_init.sql
-   ```
-2. **建 Nacos 配置** —— `data_id` = 服务名（`service_system/login/workflow/rag/gateway/harness` 与 `arq_workflow/arq_ragflow`），内容照抄 `sql/old/init_nacos.yaml` 改连接信息。要点：`arq_*` 的 `redis.url` 必须与对应服务的生产者同源，否则任务投了没人消费；graphflow 不新增 `data_id`，与 ragflow 同读 `arq_ragflow` 段、只队列名独立；深度探索需 `service_harness` 段（opensandbox / agentscope / skills）。
-3. **起后端** —— 六个服务 + 四条 worker 流水线，见「本机启动」或「Docker」。
-4. **起前端** —— `pnpm build:antd` 出静态产物交 nginx，把 `/api` 反代到网关。
-
-初始账号 `admin / Admin@123`，**首次登录后立即改密码**。存量老库按版本跑 `sql/` 下的增量脚本跟上最新列与权限点。
-
-### 本机启动
-
-```bash
-pip install -r requirements.txt
-
-python -m service.service_gateway.gateway      # :18000
-python -m service.service_system.system        # :9001
-python -m service.service_login.login          # :9004
-python -m service.service_workflow.workflow    # :9003
-python -m service.service_rag.rag              # :9002（需 ES + Neo4j）
-python -m service.service_harness.harness      # :9005（需 OpenSandbox 沙箱服务）
-
-# arq worker：-t 必填，四条流水线各起一个进程组（队列完全隔离）
-python -m arq_tasks.run_workers -t workflow  -n 4 -p 1
-python -m arq_tasks.run_workers -t ragflow   -n 2 -p 1
-python -m arq_tasks.run_workers -t graphflow -n 2 -p 1
-python -m arq_tasks.run_workers -t harness   -n 2 -p 1
-
-cd ui-ai && pnpm install && pnpm dev:antd      # :5666（已配 /api → 127.0.0.1:18000）
-```
-
-### Docker
-
-只有一个后端镜像 + 一个前端镜像，**容器起哪个进程由注入的 `SERVICE_NAME` 决定**。一键起全部（前后端拆两个 compose，先起后端、前端错峰再 build，避免一次 `--build` 同时编译前后端打爆内存）：
-
-```bash
-cp docker/.env.example docker/.env   # 填 NACOS_ADDR
-docker compose -f docker/docker-compose.backend.yml up -d --build   # 后端：6 服务 + 4 worker（+ 可选 OpenSandbox）
-docker compose -f docker/docker-compose.ui.yml up -d --build        # 前端：等后端起来后单独 build/up
-# 浏览器开 http://<host>:8080（UI_PORT）
-```
-
-compose 已覆盖全部服务与四条流水线；逐容器 `docker run` 示例、环境变量（`SERVICE_NAME` / `NACOS_ADDR` / `<服务名>_port` / `ARQ_WORKERS` / `SPLIT_NUMBER` 等）与启动脚本细节见 `docker/`、`scripts/` 与「相关文档」。`k8s/` 目录预留，尚未编写清单。
+1. **Agent 评测与自动化调优（当前最大的一块短板）**：评测集管理 → 批量跑批与版本对比 → 线上对话一键回流成样本 → 提示词与编排的自动优化建议，把「改一版提示词全靠手测」变成可回归的闭环
+2. 知识库：图谱向量投影与检索融合持续调优、音视频库分型深化、graphflow 多切片横向扩容
+3. 智能体编排：跨团队产物共享、更细的调度与失败恢复策略（四模式已可用，继续深化）
+4. 数据集 / 训练 / 推理 / 评估 / Notebook 模块落地
+5. Kubernetes 清单与 Helm chart
 
 ---
 
-## 四、技术栈
+## 🛠 想部署到自己的环境？
 
-| 层 | 选型 |
-|---|---|
-| 后端 | Python 3.11 · FastAPI（全异步）· SQLAlchemy 2.0 + aiomysql · Pydantic v2 |
-| 进程与部署 | gunicorn + UvicornWorker · Docker · Nacos（注册 / 配置中心） |
-| 数据与中间件 | MySQL 8.x · Redis · 阿里云 OSS · Elasticsearch 8.x · Neo4j 5.x |
-| 异步任务 | arq 0.28 分片队列，workflow / ragflow / graphflow / harness 四条流水线独立消费、多进程横向扩展 |
-| 智能体 | agentscope 2.x（ReAct + workspace / 技能框架）· OpenSandbox 自托管云沙箱（每用户持久化 workspace）· MCP 官方 Python SDK |
-| 检索 | ES 双索引 `rag_knowledge_chunk` + `rag_kg_vector`：BM25 + 1024 维 dense kNN 动态加权 · 重排按请求选 · 可叠加图谱检索一路 |
-| 文档解析 | `common_file_parser`：native + minerU 双引擎 + auto 调度，8 种分块策略 |
-| 知识评测 | RAGAS 5 大指标，自写 langchain-core 适配器把本仓模型服务接入裁判 |
-| 通信 | httpx 全局连接池（HTTP/2）· WebSocket · SSE（sse-starlette） |
-| 前端 | Vue 3.5 · TypeScript · Vite · vben v5（pnpm + turbo monorepo）· ant-design-vue · Vue Flow · CodeMirror/Monaco |
-| 鉴权 | JWT + Redis 会话 · API Key 双通道 · RBAC 权限点 |
+**→ 部署请看这里：[部署指南 docs/DEPLOY.md](docs/DEPLOY.md)**（[English](docs/DEPLOY.en.md)）
+
+一页讲完：环境要求、一条 SQL 初始化、Nacos 配置要点、本机启动、Docker Compose 一键起、沙箱镜像与持久卷挂载、目录结构与运行时拓扑。
 
 ---
 
-## 五、目录结构
+## 💬 交流与反馈
 
-```
-├── common/            # 公共层：app 引导 / nacos / 中间件 / 权限 / 模型 / 解析 / 存储 / 连接池，不放业务逻辑
-├── service/           # 业务微服务，一服务一端口
-│   ├── service_gateway/   :18000 路由转发 + 鉴权 + 限流 + AI 模型网关
-│   ├── service_system/    :9001  RBAC + 模型广场 + 运营监控
-│   ├── service_login/     :9004  登录注册
-│   ├── service_workflow/  :9003  编排域（execution / workflow_engine / routers…）
-│   ├── service_rag/       :9002  知识库：配置 / 文档 / 检索 / 图谱 / 评测 / 开放 API
-│   └── service_harness/   :9005  深度探索：会话 / 轮次 / SSE / 沙箱文件代理 + agent（ReAct / workspace 工厂 / 技能种入）
-├── arq_tasks/         # 四条流水线的 worker 配置 + 任务函数 + 多进程入口（run_workers -t …）
-├── ui-ai/             # 前端 vben v5 monorepo（apps/web-antd 是实际使用的 app）
-├── scripts/           # 启动脚本：容器与裸机共用同一份
-├── docker/            # Dockerfile（后端）· Dockerfile.ui（前端）· compose · nginx 模板
-├── sql/               # v2_init.sql（新环境唯一入口）· init_nacos.yaml · old/（历史增量脚本）
-├── docs/              # 设计文档
-└── k8s/               # 预留
-```
+Issues 与 PR 都欢迎 —— 报 bug 时带上一轮的执行链路截图，定位会快很多。
 
----
+<table>
+<tr>
+<td width="50%">
 
-## 六、系统架构
+**先体验，再决定要不要装**
 
-```
-前端 ui-ai (Vue3 + vben v5)  ── 只发 /api/**，同源代理（vite / nginx），浏览器不跨域
-        │
-        ▼
-service_gateway :18000 ── 唯一对外入口：路由发现(Nacos) · JWT · 限流 · 审计 · x-trace-id · API Key
-        │                       /api/model：OpenAI 兼容模型入口（key → 限流 → 厂商 → SSE）
-        ▼
-system :9001 · login :9004 · workflow :9003 · rag :9002 · harness :9005
-        │                       │ 异步执行（Redis 分片队列，四条独立流水线）
-        │   arq workflow · arq ragflow · arq graphflow · arq harness
-        ▼
-基础设施  Nacos（注册 + 全部业务配置）· MySQL · Redis · 阿里云 OSS · ES · Neo4j · OpenSandbox 云沙箱（每用户持久化 workspace）
-```
+🚀 http://8.146.233.56:12345
+`viewer` / `viewer`
 
-**几条贯穿全局的约定**：① 一个 `create_app` 引导所有服务，依赖初始化失败会回滚 Nacos 注册；② 上层鉴权、底层裸查——ES/Neo4j/存储只按服务层下发的 id 白名单裸查，自身不做权限判断；③ 环境差异只存在于 Nacos，代码不写死连接串；④ 存储只搬字节，换后端不改代码。
+📦 [GitHub](https://github.com/Anton2025-11-06/DRAGON-AI)
+🇨🇳 [Gitee 国内加速](https://gitee.com/Anton2022/dragon-ai)
+
+</td>
+<td width="50%">
+
+**加微信聊聊需求 / 拉你进交流群**
+（备注 DRAGON-AI）
+
+<img src="docs/img.png" width="180" alt="微信二维码" />
+
+</td>
+</tr>
+</table>
 
 ---
 
-## 七、开发进度
-
-**✅ 已开发（可直接使用）**：`service_system`（RBAC / ACL / 模型广场 / 监控）、`service_login`、`service_gateway`（含 AI 模型网关）、`service_workflow`（画布 / 21 节点 / submit / 审批 / 记忆）、`service_rag`（三类库 / 混合检索 / graphflow 图谱 / RAGAS 评测 / 开放 API）、`service_harness`（ReAct + 持久化云沙箱 / 时间线 / AskUser / 上传优化 / 产物自动渲染）、`arq_tasks` 四流水线、`common_storage`、`ui-ai` 前端。
-
-**📋 规划中（仅空包骨架，别当能力看）**：`service_datasets`、`service_train`、`service_inference`、`service_eval_model`、`service_notebook`——只预留了包目录、限流桶名与网关别名，无任何接口。
-
----
-
-## 八、路线图
-
-1. 知识库：图谱向量投影与检索融合持续调优、音视频库分型深化、graphflow 多切片横向扩容
-2. **智能体团队编排**：在深度探索单智能体之上升级为多智能体协作——组合多个角色 / 模型 / 工具 / 挂载资源的智能体成「团队」，任务分派、消息交接与沙箱产物共享
-3. 数据集 / 训练 / 推理 / 评估 / Notebook 模块落地
-4. K8s 清单与 Helm chart
-
----
-
-## 九、相关文档
-
-| 文档 | 内容 |
-|---|---|
-| `docs/workflow-execution-contract.md` | 工作流执行域对外契约与内部设计（加任何对外字段必须先改这份） |
-| `docs/workflow-approval-memory.md` | 审批与记忆的状态机、需求评审结论与实现补记 |
-| `docs/workflow-design.md` | 编排模块设计 |
-| `docs/RAG知识库模块开发SPEC.md` | 知识库（RAG）模块需求与设计口径 |
-| `sql/v2_init.sql` | 新环境数据库初始化唯一入口 |
-| `sql/old/init_nacos.yaml` | Nacos 配置样例（storage 段字段含义、arq 流水线同源关系） |
-
----
-
-<p align="center">如果这个项目对你有帮助，欢迎点个 Star ⭐ · Issues 与 PR 都欢迎</p>
+<p align="center">如果这个项目帮你省下了一周对接时间，顺手点个 Star ⭐</p>
