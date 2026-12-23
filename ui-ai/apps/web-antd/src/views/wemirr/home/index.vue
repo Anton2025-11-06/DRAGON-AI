@@ -1101,6 +1101,8 @@ export default defineComponent({
       // 面板里取消勾选的，芯片也从框里揭掉
       syncComposerChips();
       if (nextAgent && agentKeyOf(nextAgent) !== previousKey) modelId.value = 0;
+      // 面板里把智能体摘掉了：回到纯深度探索，兜回列表第一项
+      if (!nextAgent) fillDefaultModel();
       commandOpen.value = false;
       focusComposer();
     }
@@ -1241,6 +1243,8 @@ export default defineComponent({
       if (chip.source === 'agent') {
         if (orchAgent.value && agentKeyOf(orchAgent.value) === chip.key) {
           orchAgent.value = null;
+          // 与 clearAgent 同口径：芯片揭掉了就没自带模型可依，兜回列表第一项
+          fillDefaultModel();
         }
         return;
       }
@@ -1368,6 +1372,8 @@ export default defineComponent({
       mountedItems.value = mountsToItems(meta?.mounts || {});
       orchAgent.value = meta?.orchAgent || null;
       applyComposerDraft(s.id);
+      // 存过模型就尊重该会话的原值；没存过（或草稿里的智能体芯片已失效）才兜第一项
+      fillDefaultModel();
       scrollToBottom();
       // 后台会话只保留队列；切回来时若已空闲，从队首继续。
       scheduleQuestionQueue(s.id);
@@ -1652,6 +1658,8 @@ export default defineComponent({
       modelId.value = 0;
       mountedItems.value = [];
       orchAgent.value = null;
+      // 新会话开局就带上下拉第一项（列表为空则仍是不选，交给发送前的提示引去申请）
+      fillDefaultModel();
       // 框内同时有正文与芯片，光清 inputValue 不够，得把 contenteditable 一并抹干净
       composerRef.value?.clear();
       inputValue.value = '';
@@ -1681,6 +1689,43 @@ export default defineComponent({
 
     // ==================== 模型 ====================
 
+    /** 下拉第一项的 id（后端按 model id 升序返回本人可用模型，第一项即最先登记的那个） */
+    function firstModelId(): number {
+      return Number(modelOptions.value[0]?.id) || 0;
+    }
+
+    /**
+     * 没选模型就兜到列表第一项：只要有一个可用模型，就不该把「先挑个模型」当成用户的
+     * 开局动作（纯深度探索没模型根本跑不了）。两种情况刻意不兜——带着智能体时填了
+     * 等于盖掉它自带的模型（见 changeModel 的告警）；列表为空时压根没得兜。
+     */
+    function fillDefaultModel() {
+      if (modelId.value || orchAgent.value) return;
+      modelId.value = firstModelId();
+    }
+
+    /** 占位文案：一个可用模型都没有时直说，否则点开是个空下拉，看不出卡在哪 */
+    const modelPlaceholder = computed(() => {
+      if (modelOptions.value.length === 0) return '暂无可用模型，请先申请授权';
+      return orchAgent.value && !modelId.value
+        ? '智能体自带配置模型'
+        : '选择模型';
+    });
+
+    /**
+     * 没模型又没智能体时拦住发送：列表为空（无从兜底）与有列表没选是两回事，
+     * 前者要的是去申请授权，后者只是漏了一步。
+     */
+    function blockSendWithoutModel(): boolean {
+      if (modelId.value || orchAgent.value) return false;
+      message.warning(
+        modelOptions.value.length === 0
+          ? '暂无可用模型，请先申请模型授权'
+          : '请先在下方选择一个已授权的模型',
+      );
+      return true;
+    }
+
     async function loadModels() {
       try {
         const res = await api.HarnessModels();
@@ -1688,6 +1733,8 @@ export default defineComponent({
       } catch {
         modelOptions.value = [];
       }
+      // 模型列表与历史会话是并发拉的，后到的那一路补上这次兜底
+      fillDefaultModel();
     }
 
     /**
@@ -1718,10 +1765,7 @@ export default defineComponent({
       const atts = readyAttachments();
       if (!text && atts.length === 0) return;
       // 选了智能体就可以不选模型（用智能体自带的）；纯深度探索没模型跑不了
-      if (!modelId.value && !orchAgent.value) {
-        message.warning('请先在下方选择一个已授权的模型');
-        return;
-      }
+      if (blockSendWithoutModel()) return;
       const messageText = text || '请分析我上传的附件';
       const displayText = text || `已上传 ${atts.length} 个附件`;
       // 生成、停止收尾和请求投递期间都允许继续输入；发送键只入队，不再兼任停止键。
@@ -1954,10 +1998,7 @@ export default defineComponent({
     async function submitAskUser(msg: ChatMsg) {
       if (msg.answered || sending.value) return;
       // 与 handleSend 同口径：选了智能体即可免选模型
-      if (!modelId.value && !orchAgent.value) {
-        message.warning('请先在下方选择一个已授权的模型');
-        return;
-      }
+      if (blockSendWithoutModel()) return;
       const pending = msg.pending || [];
       const draft = msg.answers || {};
       const answers = pending.map((q) => {
@@ -2577,13 +2618,20 @@ export default defineComponent({
       orchAgent.value = next;
       // 添加了智能体→模型选择自动置空（框里改显「智能体自带配置模型」）；
       // 用户再手动选则视为覆盖，见 changeModel 的提示
-      if (next) modelId.value = 0;
+      if (next) {
+        modelId.value = 0;
+      } else {
+        // 取消选择智能体那一路：回到纯深度探索，兜回列表第一项
+        fillDefaultModel();
+      }
       agentPickerVisible.value = false;
     }
 
     /** X 掉已选智能体：回到纯深度探索（本轮不再走任何编排运行时） */
     function clearAgent() {
       orchAgent.value = null;
+      // 智能体一走就没有「自带的模型」可依，兜回列表第一项
+      fillDefaultModel();
     }
 
     // ==================== 沙箱文件逻辑 ====================
@@ -2935,6 +2983,7 @@ export default defineComponent({
       sessionLoading,
       modelId,
       modelSelectOptions,
+      modelPlaceholder,
       switchSession,
       newSession,
       deleteSession,
@@ -3759,9 +3808,7 @@ export default defineComponent({
               class="hermes-model-select"
               size="small"
               :options="modelSelectOptions"
-              :placeholder="
-                orchAgent && !modelId ? '智能体自带配置模型' : '选择模型'
-              "
+              :placeholder="modelPlaceholder"
               allow-clear
               placement="topLeft"
               :value="modelId || undefined"

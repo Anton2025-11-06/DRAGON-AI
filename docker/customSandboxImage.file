@@ -14,6 +14,7 @@ RUN apt-get update -qq \
         fonts-wqy-zenhei \
         ripgrep \
         unzip \
+        git \
         # nodejs 前置依赖
         gnupg \
         # playwright 浏览器系统依赖
