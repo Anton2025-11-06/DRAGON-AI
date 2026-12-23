@@ -366,18 +366,22 @@ mcp_cli_router = APIRouter(prefix="/mcp-auth", tags=["深度探索-MCP认证(CLI
 
 
 @mcp_cli_router.post("/{mcp_id}/connect", summary="发起 CLI 托管认证（沙箱内后台登录）")
-async def harness_mcp_cli_connect(request: Request, mcp_id: int, session_id: str = ""):
+async def harness_mcp_cli_connect(request: Request, mcp_id: int, session_id: str = "",
+                                  force: bool = False):
     """在本人沙箱里后台拉起装包 + 登录，回 stage/scanHint。
 
     授权链接不在这一份回执里：那一刻 CLI 还没打印，只有 poll 从日志里抓得到（所以
     前端弹一个先转圈、链接到了再变可点的框，而不是一次性展示完整表单）。
+
+    默认接上沙箱里还没结束的那次登录（重复点不会重扫一个码、也不作废上一个码）；
+    要换账号重登时带 force=true 强制重起一轮。
     """
     from service.service_workflow.services.mcp_service import McpServerService
 
     login_user = await get_login_user(request)
     try:
         async with sandbox_file_service.command_channel(login_user, session_id or None) as run:
-            data = await McpServerService.connect_cli(login_user, mcp_id, run)
+            data = await McpServerService.connect_cli(login_user, mcp_id, run, force)
         return ApiResponse.success(data=data)
     except (sandbox_file_service.HarnessSandboxError, ValueError) as e:
         return ApiResponse.error(400, str(e))

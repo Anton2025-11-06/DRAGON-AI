@@ -63,7 +63,7 @@ import shlex
 import time
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import httpx
 from sqlalchemy import delete, select
@@ -217,9 +217,15 @@ def validate_auth_config(auth_type: str, auth_config: Optional[dict],
         # 命令声明只收字符串：拼进沙箱脚本的东西一旦是 dict/list，落盘就是一行坏 shell
         for key in ("authUrlDomain", "checkCommand", "installCommand", "loginCommand",
                     "logoutCommand", "pathExtra", "scanHint", "statusCommand",
-                    "tokenCommand", "tokenField", "tokenPath"):
+                    "loginCodeParam", "tokenCommand", "tokenField", "tokenPath"):
             if cfg.get(key) is not None and not isinstance(cfg.get(key), str):
                 raise McpAuthError(f"CLI 认证声明的 {key} 必须是字符串命令或文案")
+        # 深链参数名：默认 user_code（钉钉/GitHub/MS 都是这个），厂商叫法不同才需要改；
+        # 显式填空串是「不要拼码，给裸链就行」。参数名会拼进 URL，所以只收合法标识符
+        code_param = cfg.get("loginCodeParam")
+        if isinstance(code_param, str) and code_param.strip() \
+                and not _CLI_CODE_PARAM_RE.fullmatch(code_param.strip()):
+            raise McpAuthError(f"CLI 认证声明的 loginCodeParam 不是合法的参数名: {code_param}")
         # loginEnv 是要 export 进沙箱 shell 的，键名必须像个变量名（值只收标量，dict/list
         # 一落脚本就是坏 shell）；靠正则挡掉「键名里藏分号」这种拼接口子。不叫 env 是因为
         # env 这个键已被「STDIO 子进程环境变量注入」占用（见 build_stdio_env）
@@ -951,8 +957,21 @@ RunCommand = Callable[[str], Awaitable[str]]
 _CLI_SEP_ST = "===MCPCLI_ST==="
 _CLI_SEP_LOG = "===MCPCLI_LOG==="
 _CLI_SEP_EXIT = "===MCPCLI_EXIT==="
+# 「上一次登录进程还活着」的标记（接续会话用，见 _cli_resume）
+_CLI_SEP_LIVE = "===MCPCLI_LIVE==="
 # 命令输出里的授权链接：截到空白/引号/尖括号为上，行尾的常见标点单独剔
 _CLI_URL_RE = re.compile(r"https?://[^\s'\"<>\]\[]+")
+# 设备短码（RFC 8628 的 user_code，钉钉是 XXXX-XXXX）与它在链接里的默认参数名：
+# 厂商常常两条链接都打（带码深链 + 裸链），裸链还得人回日志里手抄短码
+_CLI_CODE_PARAM = "user_code"
+_CLI_CODE_PARAM_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,40}")
+_CLI_CODE_SHAPE = r"[A-Z0-9]{4,6}(?:-[A-Z0-9]{3,6})?"
+_CLI_CODE_KW_RE = re.compile(
+    rf"(?:user[\s_-]?code|auth(?:orization)?[\s_-]?code|device[\s_-]?code|\bcode\b"
+    rf"|授权码|验证码|设备码|代码)\s*[:：=]?\s*({_CLI_CODE_SHAPE})", re.I)
+# 裸形状这一路只认带连字符的（钉钉/GitHub 同形）且保持大小写敏感：不要求连字符的话，
+# 「FILE」「ERROR」这类四个字母的大写词都会被当成短码抓走
+_CLI_CODE_RE = re.compile(r"\b([A-Z0-9]{4,6}-[A-Z0-9]{3,6})\b")
 # 登录态目录清单的分段标记（一次命令带回配置目录与 XDG 两份，分隔串自己打）
 _CLI_HINT_XDG = "===MCPCDI_XDG==="
 # 装包失败落盘的标记文件后缀（与后台脚本同名，探针按存在性判）
@@ -1023,14 +1042,57 @@ async def _cli_run(run: RunCommand, command: str, label: str) -> str:
                            code="MCP_AUTH_SANDBOX") from e
 
 
-def _cli_url(text: str, domain: str) -> str:
-    """从命令输出里抠授权链接：优先带声明域名的那条，否则取最后一条（与 workbuddy 同法）。"""
-    urls = [u.rstrip(".,;)") for u in _CLI_URL_RE.findall(text or "")]
+def _cli_urls(text: str) -> list:
+    return [u.rstrip(".,;)") for u in _CLI_URL_RE.findall(text or "")]
+
+
+def _cli_code_in_url(url: str, param: str) -> str:
+    """链接里已带的短码（<param>=XXXX）：有就是厂商给的 verification_uri_complete。"""
+    if not param or not url:
+        return ""
+    hit = re.search(rf"[?&]{re.escape(param)}=([^&#\s]+)", url, re.I)
+    return hit.group(1) if hit else ""
+
+
+def _cli_code(text: str, param: str) -> str:
+    """抠设备短码：先看链接里已带的，再看「授权码: XXXX-XXXX」这类行。
+
+    按形状扫之前先把 URL 片段抹掉而不是丢掉整行：钉钉那条链接里的 callerUmt 是一长串带
+    连字符的 base64，与短码同形；而「请访问 https://… 并输入代码 XXXX-XXXX」这种一行里
+    既有链接又有码的写法很常见，按行丢会把码一起丢掉。
+    """
+    for url in _cli_urls(text):
+        got = _cli_code_in_url(url, param)
+        if got:
+            return got
+    plain = _CLI_URL_RE.sub(" ", text or "")
+    hit = _CLI_CODE_KW_RE.search(plain) or _CLI_CODE_RE.search(plain)
+    return hit.group(1) if hit else ""
+
+
+def _cli_url(text: str, domain: str, param: str = _CLI_CODE_PARAM, code: str = "") -> str:
+    """挑一条授权链接：带短码的深链优先，其次按声明域名，最后才取末条。
+
+    dws 会把两条都打出来——先「授权链接（已填入授权码）」，再「手动输入授权码的链接」。
+    按「取最后一条」的老写法恰好选中要人肉输码的那条，点进去还得回日志里手抄短码。
+    只打裸链的厂商，这里按扫到的短码自己补上参数。
+    """
+    urls = _cli_urls(text)
+    if not urls:
+        return ""
+    if param:
+        deep = [u for u in urls if _cli_code_in_url(u, param)]
+        if deep:
+            return deep[-1]
     if domain:
         hit = [u for u in urls if domain.lower() in u.lower()]
         if hit:
             return hit[-1]
-    return urls[-1] if urls else ""
+    picked = urls[-1]
+    if param and code and not _cli_code_in_url(picked, param):
+        sep = "&" if "?" in picked else "?"
+        picked = f"{picked}{sep}{param}={quote(code, safe='')}"
+    return picked
 
 
 def _first_json(text: str) -> dict:
@@ -1122,11 +1184,65 @@ def _cli_launch_script(cfg: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def start_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
+async def _cli_resume(run: RunCommand, row: McpServer, user_id: int) -> Optional[dict]:
+    """上一次登录还在沙箱里跑着就接上它，不再重新来一遍。
+
+    每点一次都 logout + 清凭证 + 重装 + 重拉登录，代价是用户手上那个还没扫的设备码当场
+    作废：关掉弹窗又点开的人会遇到「我刚扫的码怎么失效了」，然后反复重扫。
+    这里认出「同一个人在同一条连接上还有一次没结束的登录」，把它已经打出的链接与短码
+    原样交回去，让弹窗接着轮那一份。
+
+    进程已退出、会话已过期、沙箱问不动都回 None —— 宁可重来一轮，也不要接一个死会话。
+    """
+    key = _cli_key(row.id, user_id)
+    ctx = await redis_client.get(key, to_dict=True)
+    if not isinstance(ctx, dict) or not ctx.get("base"):
+        return None
+    base = str(ctx["base"])
+    # 存活标记打在日志之前、日志按分隔串切在后面：登录输出里恰好出现同样的串也不会误判
+    probe = (f"{_cli_ctx_head(ctx)}; P=$(cat {base}.pid 2>/dev/null); "
+             f'if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo {_q(_CLI_SEP_LIVE)}; fi; '
+             f'echo {_q(_CLI_SEP_LOG)}; tail -c {_CLI_PROBE_TAIL} {base}.log 2>/dev/null')
+    try:
+        out = await _cli_run(run, probe, "接续上次的登录")
+    except McpAuthError as e:
+        # 问不动就当没有这回事，照常起新一轮（起新轮的命令若也失败会另报）
+        log.warning("mcp cli resume failed id={} user={}: {}", row.id, user_id, e)
+        return None
+    head, _, log_text = (out or "").partition(_CLI_SEP_LOG)
+    if _CLI_SEP_LIVE not in head:
+        return None
+    try:
+        left = int(await redis_client.client.ttl(key))
+    except (TypeError, ValueError):  # 读不到剩余时间就不接，照常重起一轮
+        return None
+    if left <= 0:
+        return None
+    # 链接与短码从已有日志里再扫一遍：登录命令早就打出来了，没必要让人再等一轮轮询
+    param = str(ctx.get("codeParam") or "")
+    code = _cli_code(log_text, param)
+    url = _cli_url(log_text, str(ctx.get("domain") or ""), param, code)
+    log.info("mcp cli auth resumed: id={} user={} base={} url_backed={}", row.id, user_id,
+             base, bool(url))
+    return {
+        "resumed": True,
+        "stage": "waiting" if url else "installing",
+        "expiresIn": left,
+        "authUrl": url,
+        "userCode": code,
+        "logTail": _cli_tail(log_text),
+        "scanHint": (f"沙箱里已有一次登录在等你扫码（授权码 {code}），接着完成即可" if code
+                     else "已接上沙箱里还在进行的那次登录，不需要重新装包"),
+    }
+
+
+async def start_cli(row: McpServer, user_id: int, run: RunCommand,
+                    force: bool = False) -> dict:
     """在沙箱里后台拉起一次 CLI 登录（登录命令是阻塞的，要等用户把码扫完）。
 
-    授权链接此刻还没被打出来，所以回执里没有 authorizeUrl，只有 stage —— 链接靠
-    poll_cli 从日志里捞（这也是这一类弹窗必须轮询、不能一次性展示的原因）。
+    首次发起时授权链接还没被打出来，所以回执里没有 authUrl，只有 stage —— 链接靠
+    poll_cli 从日志里捞（这也是这一类弹窗必须轮询、不能一次性展示的原因）；而接上上一次
+    登录时（_cli_resume）链接多半已经在日志里了，那份回执会直接带出来。
 
     登录命令必须选「不依赖本机回调」的形态（dws 是 --device，厂商 CLI 常叫 device /
     no-browser+轮询）：沙箱里的 127.0.0.1 与用户浏览器的 127.0.0.1 不是同一台机器，
@@ -1140,6 +1256,17 @@ async def start_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
     # 说清，而不是让人扫完码才发现下一环节跑不下去
     if not str(cfg.get("statusCommand") or "").strip():
         raise McpAuthError("该连接没有声明 CLI 状态命令（statusCommand），请让创建人补齐认证配置")
+    # 先接上还没跑完的那一轮，再考虑重来：重复点连接器不该变成重复认证（前一个设备码
+    # 会被下面的 logout 作废）。force 是用户在弹窗里明确要「换个账号重登」时才给。
+    # 接续只是省一次扫码，这一步问不通就照常起新一轮，不能因此把认证入口卡死。
+    if not force:
+        try:
+            reused = await _cli_resume(run, row, user_id)
+        except Exception as e:  # noqa: BLE001
+            log.warning("mcp cli resume errored id={} user={}: {}", row.id, user_id, e)
+            reused = None
+        if reused is not None:
+            return reused
     # 每次认证都先撤掉上一次那份，再拉新的登录：沙箱是常驻的（进程级 manager + 租约），
     # 上一轮的 CLI 登录态还在的话，第一次探针就会因 statusMatch 命中而直接报「已认证」——
     # 用户根本没扫码，收回的还可能是一个月前那份、甚至别人的身份；想换账号重连更是换不掉。
@@ -1173,6 +1300,9 @@ async def start_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
         # 执行环境随会话存一份：后面的探针/取 token 命令是新 shell，得原样回放
         "pathExtra": _cli_path_extra(cfg), "loginEnv": _cli_env(cfg),
         "domain": str(cfg.get("authUrlDomain") or "").strip(),
+        # 没声明就用 user_code；显式声明空串是「不要把码拼到链接上」
+        "codeParam": (_CLI_CODE_PARAM if "loginCodeParam" not in cfg
+                      else str(cfg.get("loginCodeParam") or "").strip()),
         "statusCommand": str(cfg.get("statusCommand") or "").strip(),
         "statusMatch": str(cfg.get("statusMatch") or "").strip(),
         "statusMatchJson": cfg.get("statusMatchJson") or {},
@@ -1315,7 +1445,12 @@ async def poll_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
              f'if [ -f {base}{_CLI_FAIL_SUFFIX} ]; then echo INSTALL_FAIL; fi')
     out = await _cli_run(run, probe, "探测登录状态")
     status_text, log_text, exited, install_failed = _cli_split(out)
-    auth_url = _cli_url(log_text or status_text, str(ctx.get("domain") or ""))
+    # 链接与短码都从登录输出里扫（日志没有才退到状态命令输出）：带码深链优先，
+    # 码本身另外回一份，让用户能核对、也能在只能开在别的设备上时手抄
+    body = log_text or status_text
+    param = str(ctx.get("codeParam") or "")
+    code = _cli_code(body, param)
+    auth_url = _cli_url(body, str(ctx.get("domain") or ""), param, code)
     st_hit = _cli_status_matched(status_text, ctx)
     matched = st_hit or _cli_status_matched(log_text, ctx)
     if matched:
@@ -1347,7 +1482,7 @@ async def poll_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
                                  "installCommand/pathExtra）"))
         return {"status": "failed", "authorized": False, "message": message[:800]}
     return {"status": "pending", "authorized": False, "authUrl": auth_url,
-            "logTail": _cli_tail(log_text), "waitSeconds": 3,
+            "userCode": code, "logTail": _cli_tail(log_text), "waitSeconds": 3,
             "stage": "waiting" if auth_url else "installing"}
 
 

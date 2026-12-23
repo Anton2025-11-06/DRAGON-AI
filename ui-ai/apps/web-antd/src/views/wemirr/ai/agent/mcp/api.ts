@@ -84,6 +84,11 @@ export interface McpAuthConfig {
   /** CLI：装 CLI 本身（沙箱里已装 node/npm，npm i -g xxx 即可） */
   installCommand?: string;
   issuer?: string;
+  /**
+   * CLI：授权链接上携带设备短码的参数名，缺省 user_code（钉钉/GitHub/MS 同名）。
+   * 填别的名字适配厂商私有叫法，填空串表示「不要把码拼到链接上」。
+   */
+  loginCodeParam?: string;
   /** CLI：登录命令，阻塞到用户扫完码，故在沙箱里后台跑 */
   loginCommand?: string;
   /**
@@ -145,13 +150,21 @@ export interface McpAuthStatus {
 
 /** 发起现场认证的回执（POST /mcp-auth/{id}/connect），前端只认 mode 分支 */
 export interface McpAuthConnectResult extends Partial<McpAuthStatus> {
+  /** 从 CLI 输出里抓到的授权链接：只在上次登录还活着时直接给出（同 poll） */
+  authUrl?: string;
   /** OAUTH 用：新窗口打开它 */
   authorizeUrl?: string;
   /** 本次授权会话还能活多久（秒）：设备码 TTL、OAuth 扫码超时都靠它画倒计时 */
   expiresIn?: number;
   interval?: number;
+  /** CLI：接上上一次登录时顺手回一份日志尾部（只给进度看，不当判据） */
+  logTail?: string;
   mode: 'CLI' | 'DEVICE' | 'NONE' | 'OAUTH' | 'STATIC';
+  /** CLI：接上了沙箱里还没结束的那次登录（没有重起一轮） */
+  resumed?: boolean;
   scanHint?: string;
+  /** CLI：installing-还在装包 / waiting-已给出链接在等扫码 */
+  stage?: string;
   state?: string;
   userCode?: string;
   verificationUri?: string;
@@ -176,7 +189,10 @@ export interface McpAuthPollResult {
  */
 export interface McpCliAuthPollResult {
   authorized: boolean;
-  /** 从 CLI 输出里抓到的授权链接，未打印时为空 */
+  /**
+   * 从 CLI 输出里抓到的授权链接（已尽量带上设备短码），未打印时为空。
+   * 厂商常把「已填码的深链」与「要手输的裸链」两条都打出来，取的是前者。
+   */
   authUrl?: string;
   expiresAt?: null | number;
   /** 登录日志尾部（只给人看进度，不当判据） */
@@ -185,6 +201,8 @@ export interface McpCliAuthPollResult {
   /** installing-还在装包 / waiting-已给出链接在等扫码 */
   stage?: string;
   status: 'authorized' | 'failed' | 'none' | 'pending';
+  /** 从登录输出里抓到的设备短码：链接没带码时给用户手抄，带了也留着核对 */
+  userCode?: string;
   waitSeconds?: number;
 }
 
@@ -414,12 +432,14 @@ export const AuthDiscover = (data: {
  * 发起 CLI 托管登录（写登录脚本 + nohup 后台拉起）。
  * session_id 可选：传了就在该会话的沙箱里跑，不传则用本用户默认工作区。
  * 冷启动可能触发分钟级沙箱 bootstrap，这里给 120s；弹窗里靠 stage 文案说明在等什么。
+ * force：沙箱里已有一次登录在等扫码时，默认是接上它而不是重扫一个码，
+ * 要换账号重登才传 true。
  */
-export const CliAuthConnect = (id: number, sessionId = '') =>
+export const CliAuthConnect = (id: number, sessionId = '', force = false) =>
   defHttp.post<McpAuthConnectResult>(
     `/api/harness/mcp-auth/${id}/connect`,
     null,
-    { params: { session_id: sessionId }, timeout: 120_000 },
+    { params: { session_id: sessionId, force }, timeout: 120_000 },
   );
 
 /** 轮询一次：探成则平台顺手把 token 收回凭证库（worker 建连只能用库里那份） */

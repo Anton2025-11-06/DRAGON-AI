@@ -648,17 +648,18 @@ class McpServerService:
         return {"mode": "OAUTH", "authorized": False, **started}
 
     @staticmethod
-    async def connect_cli(login_user: dict, id_: int, run) -> dict:
+    async def connect_cli(login_user: dict, id_: int, run, force: bool = False) -> dict:
         """发起一次 CLI 托管认证（只给 service_harness 的沙箱执行通道用）。
 
         run 是「在当前用户沙箱里执行一条命令」的回调：本模块不 import harness（依赖
         方向只能是 harness → workflow），执行能力由调用方注进来，这里只负责权限与分派。
+        force=True 是用户明确要换个账号重登：默认会接上沙箱里还没结束的那次登录。
         """
         row = await McpServerService.load_for_action(login_user, id_, ACTION_USE)
         if _norm_auth_type(row.auth_type) != mcp_auth.AUTH_CLI:
             raise ValueError("该连接的认证方式不是 CLI 托管，请走 /api/workflow/mcp-auth 的现场认证")
         return {"mode": "CLI", "authorized": False,
-                **await mcp_auth.start_cli(row, int(login_user.get("user_id") or 0), run)}
+                **await mcp_auth.start_cli(row, int(login_user.get("user_id") or 0), run, force)}
 
     @staticmethod
     async def poll_cli(login_user: dict, id_: int, run) -> dict:

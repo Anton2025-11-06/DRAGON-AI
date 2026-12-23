@@ -51,6 +51,7 @@ import { message } from 'ant-design-vue';
 
 import { getTraceId } from '#/api/request';
 
+import { AuthStatus as fetchMcpAuthStatus } from '../ai/agent/mcp/api';
 import MarkdownRenderer from '../ai/workflow/components/debug/MarkdownRenderer.vue';
 import * as api from './api';
 import ComposerEditor from './ComposerEditor.vue';
@@ -560,8 +561,15 @@ export default defineComponent({
     /**
      * 认证弹窗（picker、命令面板、时间线提醒三处共用一个）。
      * seq 只为强制重建组件：上一条连接留下的倒计时/轮询状态不能带到这一条。
+     * reauth 是「明确要重登」：已认证的那条不再短路成「直接勾上」。
      */
-    const authModal = reactive({ id: 0, name: '', open: false, seq: 0 });
+    const authModal = reactive({
+      id: 0,
+      name: '',
+      open: false,
+      reauth: false,
+      seq: 0,
+    });
     /**
      * 认证成功后要补挂的那一条：认证只是从「想挂载」这个动作里长出来的一步，
      * 扫完码得替用户把勾打上，不能让人再点一次。
@@ -572,43 +580,145 @@ export default defineComponent({
       target: 'command' | 'picker';
     } = null;
 
-    /** 这条 MCP 是否还差本人认证（无需认证/已认证为 false；字段缺省按该提醒的算） */
-    function mcpNeedsAuth(item?: api.HarnessOptionItem): boolean {
-      if (!item) return false;
-      const type = String(item.authType || 'NONE').toUpperCase();
-      return type !== 'NONE' && item.authorized !== true;
+    /** 这条连接声明了要本人认证（NONE 以外的四种都算，包括已经认证好的） */
+    function mcpAuthAsked(item?: api.HarnessOptionItem): boolean {
+      return !!item && String(item.authType || 'NONE').toUpperCase() !== 'NONE';
     }
 
-    /** 徽章文案：过期与从未认证分开说——前者要的是「重扫」，语气更该急一点 */
+    /** 这条 MCP 是否还差本人认证（无需认证/已认证为 false；字段缺省按该提醒的算） */
+    function mcpNeedsAuth(item?: api.HarnessOptionItem): boolean {
+      return mcpAuthAsked(item) && item?.authorized !== true;
+    }
+
+    /** 正在实时核对认证状态的 MCP：一次没回来时不并发第二遍，也不让连点算成多次点击 */
+    const mcpAuthProbing = reactive<Record<string, boolean>>({});
+
+    /**
+     * 行内认证徽章：已认证也照样标出来——否则用户分不清「这条不用认证」与
+     * 「这条我刚扫过」，更无从知道在这儿就能换账号。过期与从未认证分开说，
+     * 前者要的是「重扫」，语气更该急一点。
+     */
+    function mcpAuthBadge(
+      item?: api.HarnessOptionItem,
+    ): null | { text: string; tone: string } {
+      if (!mcpAuthAsked(item)) return null;
+      // 正在实时核对就先说在核对：这一问可能要走一个来回，不能让条目看起来没反应
+      if (mcpAuthProbing[String(item?.id)])
+        return { text: '核对中…', tone: 'is-probing' };
+      if (item?.authorized === true) return { text: '已认证', tone: 'is-ok' };
+      return item?.authExpired
+        ? { text: '登录已过期', tone: 'is-warn' }
+        : { text: '未认证', tone: 'is-warn' };
+    }
+
+    /** 提醒文案（命令面板与 tooltip 用）：已认证不算提醒，那一行本来就点得动 */
     function mcpAuthLabel(item?: api.HarnessOptionItem): string {
-      if (!item || !mcpNeedsAuth(item)) return '';
-      return item.authExpired ? '登录已过期' : '未认证';
+      const badge = mcpAuthBadge(item);
+      return badge && badge.tone !== 'is-ok' ? badge.text : '';
+    }
+
+    /**
+     * 只有已认证才摆「重新认证」：没认证过的点整行就会弹扫码，再摆个按钮是多余的。
+     * 而已认证那一条点整行是勾选，没有这个入口就再也换不了账号。
+     */
+    function mcpCanReauth(item?: api.HarnessOptionItem): boolean {
+      return mcpAuthBadge(item)?.tone === 'is-ok';
+    }
+
+    /** 行 tooltip：两种状态下「点整行会发生什么」完全不同，得分别说清 */
+    function mcpPickTitle(item: api.HarnessOptionItem): string | undefined {
+      if (mcpCanReauth(item)) {
+        return '点击勾选；要换账号、或 token 提前失效了，点右侧「重新认证」';
+      }
+      return mcpAuthLabel(item)
+        ? '点击先核对认证状态：已认证直接勾上，确实没认证才弹扫码'
+        : undefined;
     }
 
     function startMcpAuth(
       id: number,
       name: string,
       follow?: { key: string; name: string; target: 'command' | 'picker' },
+      reauth = false,
     ) {
+      // 同一条连接重复点不重建弹窗：弹窗一重建就重跑一次 start()，CLI 那一路等于
+      // 把沙箱里刚打出的授权链接从头再来一遍（双保险：后端也会接上还没扫完的那一次）。
+      // 但「重新认证」本身就是要求重来，同一个 id 开着也得重建。
+      if (
+        authModal.open &&
+        authModal.id === id &&
+        !(reauth && !authModal.reauth)
+      ) {
+        pendingMount = follow || pendingMount;
+        return;
+      }
       authModal.id = id;
       authModal.name = name;
+      authModal.reauth = reauth;
       authModal.seq += 1;
       pendingMount = follow || null;
       authModal.open = true;
     }
 
-    /** MCP 条目点一下：能用的直接勾，差认证的当场认证、通过后由回调补勾 */
-    function pickMcp(item: api.HarnessOptionItem) {
+    /**
+     * 已认证的连接点「重新认证」：带着重登意图弹窗（不把已可用的 token 当作完事）。
+     * 不记 pendingMount：这一下点的是重登而不是勾选，扫完不该替用户多挂一条。
+     */
+    function startMcpReauth(id: number, name: string) {
+      startMcpAuth(id, name, undefined, true);
+    }
+
+    /**
+     * 勾选前实时问一次后端：列表里那份 authorized 是打开面板那一刻的快照，而
+     * 「在管理页刚认证完」「这一分钟里刚好过期」都发生在快照之后。只按快照决定，
+     * 要么让人白扫一次码，要么把一条用得了的连接当成用不了。
+     *
+     * status 只读凭证表、不碰沙箱（CLI 那一路也是），一次往返很轻，值得在点下去之前问。
+     * 顺手把快照那一条改正确，徽章与下一次点击都读它。
+     *
+     * @return 现在到底认证过没；问不动时回 null（不改快照、也不拦勾选）
+     */
+    async function probeMcpAuth(
+      item: api.HarnessOptionItem,
+    ): Promise<boolean | null> {
       const key = String(item.id);
-      if (!mcpNeedsAuth(item)) {
-        togglePick({ key, name: item.name, source: 'mcp' });
+      if (!Number(item.id) || mcpAuthProbing[key]) return null;
+      mcpAuthProbing[key] = true;
+      try {
+        const st = await fetchMcpAuthStatus(Number(item.id));
+        item.authorized = st.authorized === true;
+        item.authExpired = st.expired === true;
+        item.authExpiresAt = st.expiresAt ?? null;
+        return item.authorized;
+      } catch {
+        return null;
+      } finally {
+        mcpAuthProbing[key] = false;
+      }
+    }
+
+    /** MCP 条目点一下：能用的直接勾，差认证的当场认证、通过后由回调补勾 */
+    async function pickMcp(item: api.HarnessOptionItem) {
+      const key = String(item.id);
+      const mount = () => togglePick({ key, name: item.name, source: 'mcp' });
+      // 已勾上的再点一下是取消勾选，与认证无关——不然过期那条会永远揭不掉
+      if (pickerSelected.value.some((i) => i.key === key)) {
+        mount();
         return;
       }
-      startMcpAuth(Number(item.id), item.name, {
-        key,
-        name: item.name,
-        target: 'picker',
-      });
+      if (mcpNeedsAuth(item)) {
+        // 快照说「还差认证」不算数：真还差才弹框，已认证的直接补勾
+        if ((await probeMcpAuth(item)) !== true) {
+          startMcpAuth(Number(item.id), item.name, {
+            key,
+            name: item.name,
+            target: 'picker',
+          });
+          return;
+        }
+        message.success(`${item.name}：已认证，已直接勾上`);
+      }
+      mount();
     }
 
     /**
@@ -630,6 +740,9 @@ export default defineComponent({
       if (payload.revoked) return;
       if (!want) {
         message.info('认证已完成，重新提问即可用上该连接的工具');
+        // 从命令面板里点「重新认证」的：面板还开在背后，把焦点还给搜索框，
+        // 否则焦点落在弹窗留下的空壳上，方向键没人接
+        if (commandOpen.value) focusCommandSearch();
         return;
       }
       const list =
@@ -674,8 +787,12 @@ export default defineComponent({
     type CommandSource = 'agent' | MountedItem['source'];
     interface CommandResource {
       agent?: api.HarnessOrchAgent;
-      /** 认证徽章文案（未认证/登录已过期；空串不显示，只 mcp 口可能有） */
+      /** 认证徽章文案（已认证/未认证/登录已过期/核对中；空串不显示，只 mcp 口可能有） */
       authLabel?: string;
+      /** 徽章配色档位：与 MCP 选择框同一套（is-ok / is-warn / is-probing） */
+      authTone?: string;
+      /** 已认证且可重登：行右侧单独摆「重新认证」，点行本身仍然只是勾选 */
+      canReauth?: boolean;
       description?: null | string;
       key: string;
       mount?: MountedItem;
@@ -724,16 +841,22 @@ export default defineComponent({
         source,
         label,
         icon: resourceIcon(source),
-        items: items.map((item) => ({
-          key: String(item.id),
-          name: item.name,
-          description: item.description,
-          source,
-          // 只有 mcp 口带认证字段，其余三类恒为假，不往模板里漏徽章
-          needsAuth: source === 'mcp' && mcpNeedsAuth(item),
-          authLabel: source === 'mcp' ? mcpAuthLabel(item) : '',
-          mount: { key: String(item.id), name: item.name, source },
-        })),
+        items: items.map((item) => {
+          const badge = source === 'mcp' ? mcpAuthBadge(item) : null;
+          return {
+            key: String(item.id),
+            name: item.name,
+            description: item.description,
+            source,
+            // 只有 mcp 口带认证字段，其余三类恒为假，不往模板里漏徽章
+            needsAuth: source === 'mcp' && mcpNeedsAuth(item),
+            authLabel: badge?.text || '',
+            authTone: badge?.tone || '',
+            // 已认证才给重登入口：点整行是勾选，没有这个按钮就换不了账号
+            canReauth: badge?.tone === 'is-ok',
+            mount: { key: String(item.id), name: item.name, source },
+          };
+        }),
       });
       return [
         {
@@ -884,7 +1007,9 @@ export default defineComponent({
       );
     }
 
-    function toggleCommandItem(item: CommandResource): 'auth' | void {
+    async function toggleCommandItem(
+      item: CommandResource,
+    ): Promise<'auth' | void> {
       if (item.agent) {
         commandAgentKey.value =
           commandAgentKey.value === item.key ? '' : item.key;
@@ -895,9 +1020,21 @@ export default defineComponent({
         (mounted) =>
           mounted.source === item.mount?.source && mounted.key === item.key,
       );
+      // 已勾上的再点是取消勾选，与认证无关（先判 needsAuth 会把过期那条永远揭不掉）
+      if (index !== -1) {
+        commandSelectedMounts.value.splice(index, 1);
+        return;
+      }
       // 差认证的 MCP 勾上去也跑不了（后端会把它列进 mcpAuthPending、本轮根本没这个
       // 工具），所以先就地认证，认证通过由 onMcpAuthSuccess 接着把勾补上
       if (item.mount.source === 'mcp' && item.needsAuth) {
+        const option = mcpOptions.value.find((o) => String(o.id) === item.key);
+        // 快照不准：先实时问一句，已认证就直接勾上，不该再让人走一遍认证
+        if (option && (await probeMcpAuth(option)) === true) {
+          message.success(`${item.name}：已认证，已直接勾上`);
+          commandSelectedMounts.value.push({ ...item.mount });
+          return;
+        }
         startMcpAuth(Number(item.key), item.name, {
           key: item.key,
           name: item.name,
@@ -905,15 +1042,14 @@ export default defineComponent({
         });
         return 'auth';
       }
-      if (index === -1) commandSelectedMounts.value.push({ ...item.mount });
-      else commandSelectedMounts.value.splice(index, 1);
+      commandSelectedMounts.value.push({ ...item.mount });
     }
 
     /** 鼠标点条目：高亮行跟着移过去再勾选，与键盘是同一套焦点语义 */
-    function pickCommandItem(itemIndex: number, item: CommandResource) {
+    async function pickCommandItem(itemIndex: number, item: CommandResource) {
       commandItemIndex.value = itemIndex;
       // 弹出认证框时不能把焦点抢回面板：该打字的已经是弹窗里的输入框
-      if (toggleCommandItem(item) !== 'auth') focusCommandSearch();
+      if ((await toggleCommandItem(item)) !== 'auth') focusCommandSearch();
     }
 
     /** 高亮行跟着滚，不然搜出几十条时键盘选到视区外看不见 */
@@ -974,7 +1110,7 @@ export default defineComponent({
         // 资源名几乎不带空格，空格让给「勾选」；搜不进去空格不是损失
         e.preventDefault();
         const item = commandActiveItems.value[commandItemIndex.value];
-        if (item) toggleCommandItem(item);
+        if (item) void toggleCommandItem(item);
         return;
       }
       if (e.key === 'Enter') {
@@ -2633,8 +2769,12 @@ export default defineComponent({
       // MCP 现场认证
       authModal,
       mcpAuthLabel,
+      mcpAuthBadge,
+      mcpCanReauth,
+      mcpPickTitle,
       pickMcp,
       startMcpAuth,
+      startMcpReauth,
       onMcpAuthSuccess,
       // 智能体 picker
       orchAgent,
@@ -3208,10 +3348,10 @@ export default defineComponent({
               </button>
             </div>
             <div class="hermes-command-list" @mousedown.prevent>
-              <button
+              <div
                 v-for="(item, itemIndex) in commandActiveItems"
                 :key="`${item.source}:${item.key}`"
-                type="button"
+                role="button"
                 tabindex="-1"
                 class="hermes-command-item"
                 :class="{
@@ -3226,17 +3366,33 @@ export default defineComponent({
                   class="hermes-command-item-icon"
                 />
                 <span class="hermes-command-item-name">{{ item.name }}</span>
-                <em v-if="item.authLabel" class="hermes-command-item-auth">
+                <em
+                  v-if="item.authLabel"
+                  class="hermes-command-item-auth"
+                  :class="item.authTone"
+                >
                   {{ item.authLabel }}
                 </em>
                 <small v-if="item.description" class="hermes-command-item-desc">
                   {{ item.description }}
                 </small>
+                <!-- 已认证那行的重登入口：点整行只是勾选，只有这个按钮会作废登录态；
+                     行本身因此从 button 改成了 div，button 套 button 是非法嵌套 -->
+                <button
+                  v-if="item.canReauth"
+                  type="button"
+                  tabindex="-1"
+                  class="hermes-command-item-reauth"
+                  title="作废当前登录态并重新扫码（换账号）"
+                  @click.stop="startMcpReauth(Number(item.key), item.name)"
+                >
+                  重新认证
+                </button>
                 <CheckOutlined
                   v-if="isCommandItemSelected(item)"
                   class="hermes-command-item-checked"
                 />
-              </button>
+              </div>
               <div
                 v-if="commandActiveItems.length === 0"
                 class="hermes-command-empty"
@@ -3573,17 +3729,30 @@ export default defineComponent({
             :class="{
               active: pickerSelected.some((i) => i.key === String(t.id)),
             }"
-            :title="
-              mcpAuthLabel(t) ? '点击先完成连接认证，通过后自动勾上' : undefined
-            "
+            :title="mcpPickTitle(t)"
             @click="pickMcp(t)"
           >
-            <b>
-              {{ t.name }}
-              <em v-if="mcpAuthLabel(t)" class="hermes-picker-auth">{{
-                mcpAuthLabel(t)
-              }}</em>
-            </b>
+            <div class="hermes-picker-line">
+              <b>
+                {{ t.name }}
+                <em
+                  v-if="mcpAuthBadge(t)"
+                  class="hermes-picker-auth"
+                  :class="mcpAuthBadge(t)?.tone"
+                >
+                  {{ mcpAuthBadge(t)?.text }}
+                </em>
+              </b>
+              <a-button
+                v-if="mcpCanReauth(t)"
+                class="hermes-picker-reauth"
+                size="small"
+                type="link"
+                @click.stop="startMcpReauth(Number(t.id), t.name)"
+              >
+                重新认证
+              </a-button>
+            </div>
             <span>{{ t.type }} · {{ t.description || 'MCP 连接' }}</span>
           </div>
           <a-empty
@@ -3686,6 +3855,8 @@ export default defineComponent({
       v-model:open="authModal.open"
       :key="authModal.seq"
       :cli-allowed="true"
+      :close-if-authorized="true"
+      :reauth="authModal.reauth"
       :mcp-id="authModal.id"
       :mcp-name="authModal.name"
       :session-id="sessionId ? String(sessionId) : ''"
@@ -4462,6 +4633,8 @@ export default defineComponent({
       background: transparent;
       border: 1px solid transparent;
       border-radius: 9px;
+      // 行从 button 改成了 div：不显式关掉，双击连名称都会被选中（button 本来自带）
+      user-select: none;
 
       .hermes-command-item-icon {
         flex-shrink: 0;
@@ -4498,6 +4671,38 @@ export default defineComponent({
         font-size: 11px;
         font-style: normal;
         line-height: 16px;
+      }
+
+      // 已认证：绿色，与“还差一步”的橙各说各的事（配色跟 MCP 框对齐）
+      .hermes-command-item-auth.is-ok {
+        border-color: #bbf7d0;
+        background: #f0fdf4;
+        color: #15803d;
+      }
+
+      // 正在实时核对：中性蓝，它既不是结果也不是提醒
+      .hermes-command-item-auth.is-probing {
+        border-color: #dbeafe;
+        background: #eff6ff;
+        color: #1d4ed8;
+      }
+
+      // 重登入口：行右侧的文字链，比按钮轻（一列几十行时不能抢名称与用途）
+      .hermes-command-item-reauth {
+        flex: none;
+        padding: 0 4px;
+        font-size: 12px;
+        line-height: 18px;
+        color: hsl(var(--primary));
+        white-space: nowrap;
+        cursor: pointer;
+        background: transparent;
+        border: 0;
+        border-radius: 5px;
+
+        &:hover {
+          text-decoration: underline;
+        }
       }
 
       .hermes-command-item-checked {
@@ -4983,6 +5188,40 @@ export default defineComponent({
   font-size: 11px;
   font-style: normal;
   line-height: 16px;
+}
+
+// 已认证：绿色，与“还差一步”的橙、“已选中”的蓝各说各的事
+.hermes-picker-auth.is-ok {
+  border-color: #bbf7d0;
+  background: #f0fdf4;
+  color: #15803d;
+}
+
+// 正在实时核对：中性蓝灰，它既不是结果也不是提醒
+.hermes-picker-auth.is-probing {
+  border-color: #dbeafe;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+// MCP 行：名字与徽章占左侧，「重新认证」贴右边缘（点整行是勾选，重登得有单独入口）
+.hermes-picker-line {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+
+  b {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
+}
+
+.hermes-picker-reauth {
+  flex: none;
+  height: 20px;
+  padding: 0 4px;
+  font-size: 12px;
 }
 
 // 智能体弹框：四类各一节，候选多时组内整体滚动，标题不参与滚动之外的布局挤压

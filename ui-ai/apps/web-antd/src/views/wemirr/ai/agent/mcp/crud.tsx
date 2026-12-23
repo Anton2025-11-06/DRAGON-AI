@@ -341,8 +341,13 @@ export default function createCrudOptions(
           return await api.PageList(query);
         },
         addRequest: async ({ form }: AddReq) => await api.AddObj(form),
-        editRequest: async ({ form }: EditReq) =>
-          await api.UpdateObj(form.id, form),
+        editRequest: async ({ form, row }: EditReq) =>
+          // 表单里已经没有「启用状态」这一项了，可后端把缺省当启用：不带这一项，
+          // 改个描述就会把已停用的连接悄悄启用回去，所以按列表那一份原样透传
+          await api.UpdateObj(form.id, {
+            ...form,
+            status: row?.status ?? form?.status,
+          }),
         delRequest: async ({ row }: DelReq) => await api.DelObj(row.id),
       },
       toolbar: {
@@ -357,9 +362,14 @@ export default function createCrudOptions(
         wrapper: {
           buttons: {
             // 表单底部“测试连接”按钮：放到确定(ok, order=5)左边，按当前表单参数测试，无需保存
+            // CLI 托管不摆这个按钮：它的登录态只能在沙箱里产生，本页既登录不了也没有
+            // 可注入的凭证，按参数探测必然失败——和行上那个按钮同一条口径（见 cliHosted）
             testConnection: {
               text: '测试连接',
               order: 4.5,
+              show: compute(
+                ({ form }: any) => form?.authType !== 'CLI',
+              ) as unknown as boolean,
               async click({ form }: any) {
                 const hide = message.loading('正在测试连接...', 0);
                 try {
@@ -668,13 +678,9 @@ export default function createCrudOptions(
         status: {
           title: '启用状态',
           type: 'dict-switch',
-          form: {
-            value: true,
-            component: {
-              checkedChildren: '启用',
-              unCheckedChildren: '禁用',
-            },
-          },
+          // 这一项不在添加/编辑表单里出现：新增一律是启用的（后端默认值），
+          // 列表那一列只负责看出这条现在通不通得了，配置表单里少一个容易误点的开关
+          form: { show: false },
           dict: statusDict(),
           column: {
             width: 120,
