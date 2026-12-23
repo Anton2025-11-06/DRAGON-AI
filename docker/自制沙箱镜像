@@ -6,7 +6,6 @@ RUN sed -i -e 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|g' \
            /etc/apt/sources.list.d/debian.sources
 
 # 2. 预装系统依赖：原有 + nodejs 编译/运行依赖 + playwright系统库
-# playwright 浏览器运行依赖：libnss3 libatk-bridge2.0-0 libdrm2 libxkbcommon0 libgtk-4-1 libnspr4 libasound2 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libu2f-udev
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends \
         curl \
@@ -14,6 +13,7 @@ RUN apt-get update -qq \
         fonts-noto-cjk \
         fonts-wqy-zenhei \
         ripgrep \
+        unzip \
         # nodejs 前置依赖
         gnupg \
         # playwright 浏览器系统依赖
@@ -42,7 +42,7 @@ RUN uv venv --python ${GATEWAY_PYTHON} ${GATEWAY_VENV}
 # 往 venv 里装包：mcp<2.0.0 uvicorn fastapi httpx + playwright
 RUN uv pip install --python ${GATEWAY_VENV}/bin/python \
         -i https://pypi.tuna.tsinghua.edu.cn/simple \
-        "mcp<2.0.0" uvicorn fastapi httpx playwright Pillow python-pptx pandas numpy pypdf python-docx openpyxl pyinstaller
+        "mcp<2.0.0" uvicorn fastapi httpx playwright Pillow qrcode python-pptx pandas numpy pypdf python-docx openpyxl pyinstaller
 
 # agentscope 指定版本
 RUN uv pip install --python ${GATEWAY_VENV}/bin/python \
@@ -56,6 +56,10 @@ RUN ${GATEWAY_VENV}/bin/playwright install chromium
 
 # 上面内容写入到customSandbox.file文件，执行下行命令，构建镜像
 # docker build -f customSandbox.file -t sandbox-python:3.12.15-slim-full-pre-v2 .
+# 补了 unzip/qrcode 后重建时换个新 tag（别覆盖正在用的那个，便于回滚）：
+# docker build -f customSandbox.file -t sandbox-python:3.12.15-slim-full-pre-v4 .
+# 建完还要把 Nacos 的 service_harness.opensandbox.image 改到新 tag，并让在跑的旧沙箱
+# 容器销毁重建（旧容器里还是旧镜像，改配置对它无效）
 
 # 拉取opensandbox-server启动需要的镜像
 sudo docker pull lpshubd8c3xdtgach7.xuanyuan.run/library/python:3.12.15-slim;

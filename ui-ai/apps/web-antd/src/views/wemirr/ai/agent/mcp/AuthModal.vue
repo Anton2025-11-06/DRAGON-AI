@@ -581,19 +581,22 @@ onBeforeUnmount(() => {
           show-icon
           type="info"
         />
+        <!-- 链接是登录命令打到日志里的，平台只能事后捞出来交给用户点：浏览器会拦掉非
+             手势触发的 window.open，所以这一路永远是「可点」而不是「已自动跳转」 -->
+        <div v-if="authorizeUrl" class="auth-url">{{ authorizeUrl }}</div>
         <div class="auth-tip">
-          <template v-if="authorizeUrl">
-            <a :href="authorizeUrl" rel="noopener" target="_blank">
-              打开授权页面
-            </a>
-            <a-button size="small" type="link" @click="copyAuthUrl">
-              复制链接
-            </a-button>
-          </template>
+          <a-button
+            v-if="authorizeUrl"
+            size="small"
+            type="link"
+            @click="copyAuthUrl"
+          >
+            复制链接
+          </a-button>
           <span v-else>
             {{
               cliStage === 'waiting'
-                ? '沙箱里已开始等待授权，若未自动弹出页面请重新发起'
+                ? '沙箱里的登录命令还没打出授权链接，可直接看下面的日志'
                 : '沙箱正在安装登录程序（npm 装包可能要一两分钟）……'
             }}
           </span>
@@ -602,6 +605,9 @@ onBeforeUnmount(() => {
         <div v-if="cliLog" class="auth-log">{{ cliLog }}</div>
         <div v-if="pollNote" class="auth-note">{{ pollNote }}</div>
         <div class="auth-actions">
+          <a-button v-if="authorizeUrl" type="primary" @click="openAuthorize">
+            打开授权页面
+          </a-button>
           <a-button @click="checkOnce">我已经登录了，立即检查</a-button>
           <a-button @click="close">取消</a-button>
         </div>
@@ -666,6 +672,19 @@ onBeforeUnmount(() => {
 
 .auth-count {
   color: #faad14;
+}
+
+/* CLI 的授权链接是从沙箱日志里捞的，整行摊开便于核对与手工复制 */
+.auth-url {
+  padding: 8px 10px;
+  margin-top: 8px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  color: #1677ff;
+  word-break: break-all;
+  white-space: pre-wrap;
+  background: #f0f7ff;
+  border-radius: 6px;
 }
 
 /* 沙箱里登录命令的日志尾部：等装包时用户需要看到“真的在动”，但不当判据 */

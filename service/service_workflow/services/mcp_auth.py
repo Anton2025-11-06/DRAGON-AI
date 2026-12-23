@@ -955,6 +955,15 @@ _CLI_SEP_EXIT = "===MCPCLI_EXIT==="
 _CLI_URL_RE = re.compile(r"https?://[^\s'\"<>\]\[]+")
 # 登录态目录清单的分段标记（一次命令带回配置目录与 XDG 两份，分隔串自己打）
 _CLI_HINT_XDG = "===MCPCDI_XDG==="
+# 装包失败落盘的标记文件后缀（与后台脚本同名，探针按存在性判）
+_CLI_SCRIPT_SUFFIX = ".sh"
+_CLI_FAIL_SUFFIX = ".fail"
+# 报错行识别：给用户挑「能说明原因的那几行」，而不是日志末尾那两行
+_CLI_ERR_RE = re.compile(
+    r"(?i)\b(error|err!|failed|failure|not found|no such|denied|permission|timed out"
+    r"|timeout|enotfound|eai_again|econnrefused|unauth|cannot)\b")
+# 噪声行：npm 收尾必打的那句日志路径，对排障毫无价值，还会把真原因挤出摘要
+_CLI_NOISE_RE = re.compile(r"(?i)complete log of this run|_logs/.*debug-\d+\.log")
 
 
 def _q(value: str) -> str:
@@ -1064,13 +1073,20 @@ def _cli_home_path(path: str) -> str:
 
 
 def _cli_tail(text: str) -> str:
-    """日志尾部摘要（只给用户看进度，不当判据）：最多两行、三百字。"""
-    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    return "\n".join(lines[-2:])[:300]
+    """日志摘要（只给用户看进度，不当判据）：优先挑报错行，最多六行、六百字。
+
+    不能只取末尾两行：npm 的最后一行永远是「A complete log of this run can be found
+    in /root/.npm/_logs/…debug-0.log」，真正把原因的 code ENOTFOUND 那几行在它上面，
+    按尾部取恰好只留下那句没用的。
+    """
+    rows = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    rows = [ln for ln in rows if not _CLI_NOISE_RE.search(ln)] or rows
+    hits = [ln for ln in rows if _CLI_ERR_RE.search(ln)]
+    return "\n".join((hits or rows)[-6:])[:600]
 
 
 def _cli_split(out: str) -> tuple:
-    """探针输出 → (状态命令输出, 日志尾部, 登录进程是否已退出)。"""
+    """探针输出 → (状态命令输出, 日志尾部, 登录进程是否已退出, 装包是否失败)。"""
     body = out or ""
     status_text, log_text = body, ""
     if _CLI_SEP_ST in status_text:
@@ -1080,7 +1096,8 @@ def _cli_split(out: str) -> tuple:
     exit_text = ""
     if _CLI_SEP_EXIT in log_text:
         log_text, exit_text = log_text.split(_CLI_SEP_EXIT, 1)
-    return status_text.strip(), log_text.strip(), "EXITED" in exit_text
+    return (status_text.strip(), log_text.strip(), "EXITED" in exit_text,
+            "INSTALL_FAIL" in exit_text)
 
 
 def _cli_launch_script(cfg: dict) -> str:
@@ -1095,10 +1112,12 @@ def _cli_launch_script(cfg: dict) -> str:
     check = str(cfg.get("checkCommand") or "").strip()
     if install:
         # 装了又装只是浪费一次 npm 往返：写了 check 就当探针，探不过才装
-        if check:
-            lines.append(f"( {check} ) >/dev/null 2>&1 || ( {install} )")
-        else:
-            lines.append(f"( {install} )")
+        guard = f" || {{ touch \"${{0%{_CLI_SCRIPT_SUFFIX}}}{_CLI_FAIL_SUFFIX}\"; }}"
+        skip = f"( {check} ) >/dev/null 2>&1 ||" if check else ""
+        # 装包失败必须留下能事后判定的痕迹：随后登录报的 command not found 只是后果，
+        # 用户对着那句只会去改 pathExtra，真原因（沙箱出网到不了 npm 源）被埋在它上面。
+        # 标记另落一个同名 .fail 文件，而不是只打进日志——日志尾部才回读，会被截掉。
+        lines.append(f"{skip} ( {install} ) 2>&1{guard}")
     lines.append(f"( {str(cfg.get('loginCommand') or '').strip()} )")
     return "\n".join(lines) + "\n"
 
@@ -1292,9 +1311,10 @@ async def poll_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
              f"( {status_cmd} ) 2>&1 | tail -c {_CLI_PROBE_TAIL}; "
              f"echo {_q(_CLI_SEP_LOG)}; tail -c {_CLI_PROBE_TAIL} {base}.log 2>/dev/null; "
              f"echo {_q(_CLI_SEP_EXIT)}; P=$(cat {base}.pid 2>/dev/null); "
-             f'if [ -n "$P" ] && ! kill -0 "$P" 2>/dev/null; then echo EXITED; fi')
+             f'if [ -n "$P" ] && ! kill -0 "$P" 2>/dev/null; then echo EXITED; fi; '
+             f'if [ -f {base}{_CLI_FAIL_SUFFIX} ]; then echo INSTALL_FAIL; fi')
     out = await _cli_run(run, probe, "探测登录状态")
-    status_text, log_text, exited = _cli_split(out)
+    status_text, log_text, exited, install_failed = _cli_split(out)
     auth_url = _cli_url(log_text or status_text, str(ctx.get("domain") or ""))
     st_hit = _cli_status_matched(status_text, ctx)
     matched = st_hit or _cli_status_matched(log_text, ctx)
@@ -1311,14 +1331,21 @@ async def poll_cli(row: McpServer, user_id: int, run: RunCommand) -> dict:
         return {"status": "authorized", "authorized": True, "authUrl": auth_url,
                 "expiresAt": _ts(cred.expires_at)}
     if exited:
-        # 进程跑了又走了、却没检测到登录成功：绝大多数是命令不在 PATH 或装包失败，
-        # 把日志尾部原样带回去比只说「失败了」有用得多
+        # 进程跑了又走了、却没检测到登录成功：装包失败与登录失败在沙箱里只差一行输出，
+        # 但修法完全相反（前者管出网与源，后者管命令本身），混成一句等于没说
         await redis_client.delete(_cli_key(row.id, user_id))
         detail = _cli_tail(log_text or status_text)
-        return {"status": "failed", "authorized": False,
-                "message": ("沙箱里的登录进程已退出但未检测到登录成功：" +
-                            (detail or "命令可能没装好或不在 PATH（认证配置里可调 "
-                                      "installCommand/pathExtra）"))[:400]}
+        if install_failed:
+            message = ("沙箱里安装登录命令这一步就失败了，登录根本没跑起来（所以也没有"
+                       "授权链接可跳转）：" + (detail or "装包命令非零退出") +
+                       "。多是沙箱出网到不了 npm 源，可在 installCommand 里加 "
+                       "--registry=https://registry.npmmirror.com 再试；命令其实已在镜像里，"
+                       "就把 checkCommand 写对或直接清空 installCommand")
+        else:
+            message = ("沙箱里的登录进程已退出但未检测到登录成功：" +
+                       (detail or "命令可能没装好或不在 PATH（认证配置里可调 "
+                                 "installCommand/pathExtra）"))
+        return {"status": "failed", "authorized": False, "message": message[:800]}
     return {"status": "pending", "authorized": False, "authUrl": auth_url,
             "logTail": _cli_tail(log_text), "waitSeconds": 3,
             "stage": "waiting" if auth_url else "installing"}
