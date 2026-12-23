@@ -363,6 +363,8 @@ const chipKey = (chip: ComposerChip) => `${chip.source}:${chip.key}`;
 interface ComposerHandle {
   clear: () => void;
   focus: () => void;
+  /** 发完收尾：把焦点要回输入框，光标停在重铺后的芯片右边 */
+  focusToEnd: () => void;
   getChips: () => ComposerChip[];
   getHtml: () => string;
   getText: () => string;
@@ -1642,6 +1644,10 @@ export default defineComponent({
       inputValue.value = '';
       composerRef.value?.clear();
       syncComposerChips();
+      // 抹框时浏览器把光标落在了框首，芯片却是补在末尾的：不挪一下，竖线就停在
+      // 已选资源左边，而用户的下一句是接着这些资源打的（先选、后问）。
+      // 鼠标点发送那一路焦点在那颗按钮上，一并要回来，与 Enter 发送保持同一行为
+      nextTick(() => composerRef.value?.focusToEnd());
     }
 
     function removeQueuedQuestion(id: string) {

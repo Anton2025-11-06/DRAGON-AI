@@ -300,6 +300,33 @@ function saveCaret() {
   if (range) savedRange = range.cloneRange();
 }
 
+/**
+ * 把焦点要回输入框，并将光标放到全部内容之后（最后一个芯片之后）。
+ *
+ * 整框被重建过一次（发完消息 clear + 重铺芯片）时得靠它收尾：replaceChildren
+ * 之后浏览器把选区落在框首，新芯片却是 append 在末尾的，不挪一下竖线就跑到芯片
+ * 左边去了。顺序习惯是「先选资源、再打问题」，光标就该停在芯片右边。
+ *
+ * 这里主动抢焦点（而不是只在已聚焦时才生效）：用鼠标点发送时，那颗按钮会把
+ * 焦点接过去，不把它要回来就看不到光标、也打不了字。Enter 发送那一路本就在框内，
+ * 再 focus 一次无副作用（preventScroll 免得页面跳一下）。
+ * 与 focus() 的区别：那个是「回到上次的插入位置」，这里要的就是末尾。
+ */
+function focusToEnd() {
+  const el = editorRef.value;
+  if (!el) return;
+  el.focus({ preventScroll: true });
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  range.collapse(false);
+  const sel = window.getSelection();
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+  // 顺手把「最后有效位置」也改成这一处：selectionchange 是异步补发的，
+  // 留着 clear 时落到框首的那一份，下一次 restoreCaret 又会把人送回开头
+  savedRange = range.cloneRange();
+}
+
 function clear() {
   const el = editorRef.value;
   if (!el) return;
@@ -468,6 +495,7 @@ function scrollToCaret() {
 defineExpose({
   clear,
   focus,
+  focusToEnd,
   getChips: chips,
   getHtml,
   getText,
