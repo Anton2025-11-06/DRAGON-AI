@@ -1626,7 +1626,7 @@ async def auth_status(row: McpServer, user_id: int) -> dict:
     if cred is None:
         return out
     out["authorized"] = cred.status == CRED_ACTIVE and not _is_expired(cred.expires_at)
-    out["expired"] = cred.status == CRED_EXPIRED or bool(cred.expires_at) \x
+    out["expired"] = cred.status == CRED_EXPIRED or bool(cred.expires_at) \
         and cred.expires_at <= _now()
     out["expiresAt"] = _ts(cred.expires_at)
     out["canRefresh"] = bool(cred.refresh_token)
