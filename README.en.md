@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🐉 DRAGON-AI
+<img src="docs/logo.png" width="160" alt="DRAGON-AI logo" />
+
+# DRAGON-AI
 
 **An open-source, enterprise-grade AI middle platform — the "cloud AI workbench" experience, running inside your own data centre.**
 
@@ -187,7 +189,7 @@ Issues and PRs are very welcome — attaching the execution trace of the offendi
 **WeChat for feedback / to join the user group**
 (mention DRAGON-AI)
 
-<img src="docs/img.png" width="180" alt="WeChat QR code" />
+<img src="docs/chatME.png" width="180" alt="WeChat QR code" />
 
 </td>
 </tr>

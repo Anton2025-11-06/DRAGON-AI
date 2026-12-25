@@ -27,8 +27,8 @@ export const overridesPreferences = defineOverridesPreferences({
   },
   logo: {
     enable: true,
-    // 不配置品牌 logo，侧边栏/登录页仅展示应用名称文字
-    source: '',
+    // 品牌 logo 统一用 public/logo.png（与 README / 桌面端同一张）
+    source: '/logo.png',
   },
   copyright: {
     // 仓库入口改到登录页展示（见 views/_core/authentication/login.vue）：

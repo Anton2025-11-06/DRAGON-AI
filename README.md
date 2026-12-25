@@ -1,6 +1,8 @@
 <div align="center">
 
-# 🐉 DRAGON-AI
+<img src="docs/logo.png" width="160" alt="DRAGON-AI logo" />
+
+# DRAGON-AI
 
 **开源的企业级 AI 中台 —— 把「云端 AI 工作台」那套体验，搬回你自己的机房。**
 
@@ -187,7 +189,7 @@ Issues 与 PR 都欢迎 —— 报 bug 时带上一轮的执行链路截图，�
 **加微信聊聊需求 / 拉你进交流群**
 （备注 DRAGON-AI）
 
-<img src="docs/img.png" width="180" alt="微信二维码" />
+<img src="docs/chatME.png" width="180" alt="微信二维码" />
 
 </td>
 </tr>
