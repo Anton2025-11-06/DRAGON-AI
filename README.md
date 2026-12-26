@@ -6,24 +6,31 @@
 
 **开源的企业级 AI 中台 —— 把「云端 AI 工作台」那套体验，搬回你自己的机房。**
 
-模型网关 · 知识库 RAG · 知识图谱 · 工作流编排 · 会真跑代码的智能体 · 企业级权限治理
+模型网关 · 知识库 RAG · 知识图谱 · 工作流编排 · 会真跑代码的智能体 · 企业级权限治理 · 本地 / 云端双模桌面端
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Demo](https://img.shields.io/badge/在线体验-viewer%20%2F%20viewer-FF6A00)](http://8.146.233.56:12345)
+[![Desktop](https://img.shields.io/badge/桌面版-DRAGON--AI--DESKTOP-1F6FEB)](https://github.com/Anton2025-11-06/DRAGON-AI-DESKTOP)
 [![Stars](https://img.shields.io/github/stars/Anton2025-11-06/DRAGON-AI?style=social)](https://github.com/Anton2025-11-06/DRAGON-AI)
 [![Gitee](https://img.shields.io/badge/Gitee-国内加速-C71D23)](https://gitee.com/Anton2022/dragon-ai)
 
 <br/>
 
-### 👉 **[ 点 这 里 直 接 玩 · 什 么 都 不 用 装 ](http://8.146.233.56:12345)**
+### 👉 **[ 云端在线体验 · 什么都不用装 ](http://8.146.233.56:12345)**
 
 账号 `viewer` · 密码 `viewer` · 只读演示号，功能随便点
+
+### 💻 **[ DRAGON-AI Desktop · 本地 & 云端双模桌面工作台 ](https://github.com/Anton2025-11-06/DRAGON-AI-DESKTOP)**
+
+Apache-2.0 · 与云端同一套账号，能力互通
 
 [中文](README.md) / [English](README.en.md)
 
 </div>
 
 > 一句话定位：**Dify 的编排 + RAGFlow 的知识库 + WorkBuddy 那套沙箱智能体 + 一套它们都没有的企业级权限治理** —— 同一个工作区、同一份账号体系、同一套 ACL 引擎。
+>
+> 现在还有了桌面端：**同一套智能体 runtime 装进你自己的电脑 —— 本地 & 云端双模式一键切换，和云端能力互通**（详见下文 DRAGON-AI Desktop 一节）。
 
 ---
 
@@ -41,6 +48,63 @@
 - 🧩 **一个地址管住全公司的模型** —— OpenAI 兼容入口 + 模型广场：接入 → 申请 → 审批 → 发 Key → 限额/QPS → 连通性测试 → 动态上下线，全程留痕。
 - 🔌 **国产平台连不上？这里连得上** —— MCP 连接器支持 NONE / STATIC / OAUTH / DEVICE / **CLI** 五类认证：钉钉、飞书这类非标 IdP（JSON 请求体、驼峰字段、可关 PKCE）可配；必须跑厂商 CLI 才能登录的，也能在沙箱里扫码登录、一键真登出。
 - 📤 **知识库能直接喂给外部 Agent** —— 一键把检索发布成 REST 或 MCP 服务（Streamable HTTP / SSE），外部智能体拿 token 订阅；工具入参按订阅画像**动态裁剪**，生效模式与忽略项全部回显。
+
+---
+
+## 💻 DRAGON-AI Desktop：本地 & 云端双模式的桌面工作台
+
+云端中台之外，还有一只 **0-1 自研的桌面端**：[DRAGON-AI-DESKTOP](https://github.com/Anton2025-11-06/DRAGON-AI-DESKTOP)（Electron 33 + 本地 agentscope harness，Apache-2.0）。它不是「给云套个壳」，而是把同一套智能体 runtime 装进你的电脑 —— **同一套账号、同一份知识库、同一个技能仓库、同一套编排**，在「本地执行」与「云端执行」之间一键切换。
+
+### 🔁 本地 & 云端双模式，一键切换
+
+| | 🖥 本地运行 | ☁️ 云端运行 |
+|---|---|---|
+| 智能体在哪跑 | 你自己的电脑（本地 agentscope harness，SQLite 落库） | DRAGON-AI 云端（每用户一只持久云沙箱） |
+| 模型谁出 | 自配任意 OpenAI 兼容 / DashScope 等厂商密钥 | 云端已授权模型 |
+| 文件在哪 | 本机工作区，数据不出门 | 云端沙箱持久卷，换台电脑也能接着看 |
+| 状态存在哪 | 本地 SQLite，不依赖 MySQL / Redis / Nacos | 云端 MySQL / Redis / ES / Neo4j |
+| 适合谁 | 内网办公、敏感文件、离线 / 弱网 | 随时随地接着跑，关机也在跑 |
+
+### 🔗 桌面端 × 云端：同一套账号，能力全部互通
+
+- **统一账号**：桌面端直接登录云端（地址栏可改成你自己的私有化部署地址），智能体、知识库、技能、连接器同账号互通。
+- **编排双向同步**：单 / 团队 / 目标 / SOP 四模式编排 —— 桌面端创建后同步到云端共享，云端创建的拉到桌面端用本地运行时执行。
+- **知识库直连**：桌面端上传文档、发起检索，命中云端企业知识库（混合检索 + 引用溯源）。
+- **技能仓库互通**：云端技能下载到本地即用，本地写好的技能上传回云端团队共享。
+- **MCP 连接器 + CLI 登录**：必须跑厂商 CLI 才能登录的连接器，在云端沙箱里完成扫码 / 登录，桌面端实时核对认证状态。
+
+### 🆕 桌面端自己就有的硬能力
+
+- 🖱 **内置 Computer Use**：枚举窗口、截图、鼠标键盘操作你本机的软件；屏幕顶部「正在操作 · ESC 取消」浮窗，**ESC 一键接管**，工具调用逐次权限审批（ask / bypass）。
+- 🎙 **断网也能语音**：先走「对话模型厂商密钥自动档」转写（qwen3-asr-flash / whisper-1 / glm-asr，零配置），转不动就落**本地 whisper 离线兜底** —— 装完断网也能转中文。
+- ⏰ **定时任务（桌面端独有）**：`every:30m` / `daily:09:30` / 五段 cron，到点自动开本地会话跑智能体，每次运行有记录可查。
+- 📬 **连续发送队列（桌面端独有）**：上一轮还在跑就能接着发，排队、拖拽改序、编辑删除；「引导会话」把排队消息注入当前运行轮次。
+- 🧠 **长期记忆 + 人在环**：agentscope 原生长期记忆；AskUser 断点挂起、答完从断点继续（与云端同源协议）。
+- 📄 **本地产物原地预览**：docx / pptx / xlsx / Markdown / 代码（Monaco）/ HTML 直接在窗口里看，不用下载。
+- 📁 本地状态全落在用户数据目录，不写系统目录。
+
+### 🥊 对标桌面端：WorkBuddy / DSH，以及你手上正在用的那个平台
+
+> 图例：✅ 已具备 ｜ ⚠️ 部分具备 / 依赖生态或付费 ｜ ❌ 公开资料未见
+
+| 能力 | **DRAGON-AI Desktop** | WorkBuddy（腾讯） | DSH（DeepSeek Harness） |
+|---|:--:|:--:|:--:|
+| 定位 | 开源桌面工作台 + 自托管 AI 中台，双端一体 | 闭源商业 AI 办公工作台 | 开源 Agent 运行时框架 |
+| 0-1 自研 + 源码可控 | ✅ Apache-2.0，从桌面端到中台全栈可读可改 | ❌ 闭源 | ✅ MIT |
+| 本地 / 云端双模式 | ✅ 一键切换，同一账号同一份数据 | ✅ 本地 + 云端（云端绑定腾讯生态） | ⚠️ 本机为主，云端需自建 |
+| 与云端中台互通 | ✅ 可指向自己的私有化中台：知识库 / 技能 / 编排 / 模型 / 连接器 | ⚠️ 腾讯自家生态 | ❌ 自备模型接口，无配套中台 |
+| Computer Use（操作本机软件） | ✅ 窗口枚举 + 截图 + 键鼠 + ESC 接管 + 逐次审批 | ⚠️ 授权目录内文件操作 | ⚠️ 依赖插件 / 工具 |
+| 语音输入 | ✅ 厂商密钥自动档 + 本地 whisper 离线兜底 | ✅ | ⚠️ 需插件 |
+| 定时任务 | ✅ every / daily / cron | ✅ 本地 + 云端 | ✅ 本机 |
+| 多智能体编排 | ✅ 单 / 团队 / 目标 / SOP 四模式，与云端同步 | ⚠️ 内置专家并行 | ✅ 工作流 / 子代理 |
+| 权限审批 + 人在环 | ✅ 工具级 ask / bypass + AskUser 断点恢复 | ⚠️ | ⚠️ 插件化 |
+| 企业私有化（含 ACL / 审计 / 模型分发） | ✅ 整套后端可进自己机房，桌面端直连 | ❌ 闭源 SaaS | ⚠️ 自托管框架，无治理层 |
+| 成本形态 | 自有机 + 自己的模型密钥，无席位订阅 | 订阅制 | 模型按量计费 |
+| 上手成本 | 装好即用，也能拖进自建中台 | 低 | 中高（自配环境 / 插件） |
+
+> 一句话收口：**WorkBuddy 给的是一辆成品车，DSH 给的是一副能自己改的底盘，DRAGON-AI 给的是整车 + 底盘 + 调度站（云端中台），而且全套开源、可以开进自己机房。** 表中 WorkBuddy / DSH 按公开资料整理，迭代很快、标错欢迎 Issue 指正 —— 也欢迎拿你手上正在用的任何平台逐项来对。
+>
+> **如果选型关键词是「企业私有化 + 自研 + 不商业采购」**：云端中台进自己机房，桌面端直连自己的中台，代码 100% Apache-2.0 可读可改，没有商业版功能阉割、没有席位订阅 —— 先体验我们提供的云端和桌面端，再决定要不要引入内部使用。
 
 ---
 
@@ -143,6 +207,8 @@
 
 **✅ 已开发，能直接用**：`service_gateway`（含 AI 模型网关）、`service_system`（RBAC / ACL / 模型广场 / 监控）、`service_login`、`service_workflow`（画布 / 21 节点 / submit / 审批 / 记忆）、`service_rag`（三类库 / 混合检索 / 图谱流水线 / RAGAS / 知识订阅 / 开放 API）、`service_harness`（四模式编排 + 持久化云沙箱 / 时间线 / AskUser / 产物渲染 / 链路溯源）、四条 arq 流水线、`ui-ai` 前端。
 
+**💻 桌面端同样可用**：**DRAGON-AI Desktop**（Electron 33 + 本地 agentscope harness，Apache-2.0）—— 本地 / 云端双模式一键切换、内置 Computer Use（ESC 接管 + 工具逐次审批）、厂商密钥自动档 + 本地 whisper 离线语音、定时任务、连续发送队列、本地产物原地预览；源码在 [DRAGON-AI-DESKTOP](https://github.com/Anton2025-11-06/DRAGON-AI-DESKTOP)。
+
 **📋 规划中，只是空包骨架**（别当能力看）：`service_datasets`、`service_train`、`service_inference`、`service_eval_model`、`service_notebook` —— 只预留了包目录、限流桶名与网关别名，无任何接口。
 
 **⚠️ 认下的短板**：**Agent 应用级评测与自动化调优**（评测集管理、批量跑批与版本对比、线上对话回流成样本、提示词与编排的自动优化建议）目前**没有**——两张表里标 🚧 的就是这一项。我们已有的是检索层评测（RAGAS 五指标），离 HiAgent、阿里云 AgentStudio 这类商业平台的 Agent DevOps 闭环还差一整块，已列为路线图第一项。
@@ -175,11 +241,12 @@ Issues 与 PR 都欢迎 —— 报 bug 时带上一轮的执行链路截图，�
 <tr>
 <td width="50%">
 
-**先体验，再决定要不要装**
+**先体验云端和桌面端，再决定要不要引入内部使用**
 
 🚀 http://8.146.233.56:12345
 `viewer` / `viewer`
 
+💻 [桌面版 DRAGON-AI Desktop](https://github.com/Anton2025-11-06/DRAGON-AI-DESKTOP)
 📦 [GitHub](https://github.com/Anton2025-11-06/DRAGON-AI)
 🇨🇳 [Gitee 国内加速](https://gitee.com/Anton2022/dragon-ai)
 
